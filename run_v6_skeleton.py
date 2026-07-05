@@ -1,0 +1,218 @@
+import asyncio
+import logging
+import threading
+from datetime import datetime, timezone
+
+from config.settings import settings
+from config.logging import configure_logging, get_today_log_path
+from exchange.exchange_factory import ExchangeFactory
+
+from core.journal_queue import JournalQueue
+from core.journal_writer import JournalWriter
+from core.market_stream_skeleton import MarketStreamSkeleton
+from core.position_supervisor import PositionSupervisor
+from core.wss_watchdog import WssWatchdog
+
+
+WATCHDOG_LOG_INTERVAL_SECONDS = 30
+
+
+def print_startup_banner(symbols: list[str]):
+    print("====================================")
+    print("   BYBIT QUANT SYSTEM — V6 SKELETON")
+    print("====================================")
+    print(f"TRADING MODE: {settings.mode}")
+    print("MODE: READ-ONLY SKELETON")
+    print("NO ORDERS WILL BE SENT")
+    print("NO POSITIONS WILL BE CLOSED")
+    print("NO TP/SL WILL BE CHANGED")
+    print("SYMBOLS:")
+    for symbol in symbols:
+        print(f" - {symbol}")
+    print("LOG FILES:")
+    print(" - logs/trading.log")
+    print(f" - {get_today_log_path()}")
+    print("SYSTEM EVENTS:")
+    print(" - logs/daily/system_events_YYYY-MM-DD.csv")
+    print("====================================")
+
+
+async def watchdog_monitor(
+    watchdog: WssWatchdog,
+    journal_queue: JournalQueue,
+    stop_event: asyncio.Event,
+):
+    while not stop_event.is_set():
+        snapshot = watchdog.snapshot()
+
+        logging.info(
+            "WSS WATCHDOG | "
+            f"total={snapshot.total_symbols} | "
+            f"fresh={len(snapshot.fresh_symbols)} | "
+            f"stale={len(snapshot.stale_symbols)} | "
+            f"never_seen={len(snapshot.never_seen_symbols)} | "
+            f"stale_pct={snapshot.stale_pct:.2f} | "
+            f"global_stale={snapshot.is_global_stale}"
+        )
+
+        journal_queue.put_system_event(
+            event_type="WSS_WATCHDOG_SNAPSHOT",
+            severity="WARNING" if snapshot.is_global_stale else "INFO",
+            message="Watchdog snapshot",
+            details={
+                "total_symbols": snapshot.total_symbols,
+                "fresh_symbols": snapshot.fresh_symbols,
+                "stale_symbols": snapshot.stale_symbols,
+                "never_seen_symbols": snapshot.never_seen_symbols,
+                "stale_pct": snapshot.stale_pct,
+                "is_global_stale": snapshot.is_global_stale,
+                "ages": snapshot.ages,
+            },
+        )
+
+        await sleep_or_stop(stop_event, WATCHDOG_LOG_INTERVAL_SECONDS)
+
+
+async def sleep_or_stop(stop_event: asyncio.Event, seconds: float):
+    deadline = asyncio.get_running_loop().time() + seconds
+
+    while asyncio.get_running_loop().time() < deadline:
+        if stop_event.is_set():
+            return
+
+        await asyncio.sleep(0.2)
+
+
+async def async_main():
+    log_level = getattr(logging, settings.log_level.upper(), logging.INFO)
+
+    configure_logging(
+        log_file="trading.log",
+        daily_prefix="trading",
+        level=log_level,
+    )
+
+    settings.validate_exchange_credentials()
+
+    symbols = settings.symbols
+
+    if not symbols:
+        raise RuntimeError(
+            "No trading symbols configured. Check TRADING_SYMBOLS in .env"
+        )
+
+    print_startup_banner(symbols)
+
+    logging.warning("==================================================")
+    logging.warning("LAUNCHING V6 SKELETON IN READ-ONLY MODE")
+    logging.warning(f"UTC TIME: {datetime.now(timezone.utc).isoformat()}")
+    logging.warning("NO ORDER EXECUTION IS ENABLED")
+    logging.warning("==================================================")
+
+    exchange = ExchangeFactory.create()
+
+    journal_queue = JournalQueue(max_size=10000)
+
+    journal_writer = JournalWriter(
+        journal_queue=journal_queue,
+        flush_interval_seconds=2,
+        batch_size=500,
+    )
+    journal_writer.start()
+
+    journal_queue.put_system_event(
+        event_type="V6_SKELETON_STARTED",
+        severity="INFO",
+        message="V6 skeleton started",
+        details={
+            "mode": settings.mode,
+            "symbols": symbols,
+            "read_only": True,
+        },
+    )
+
+    position_supervisor = PositionSupervisor(
+        exchange=exchange,
+        configured_symbols=symbols,
+        journal_queue=journal_queue,
+        refresh_interval_seconds=30,
+    )
+    position_supervisor.start()
+
+    watchdog = WssWatchdog(
+        symbols=symbols,
+        max_stale_seconds=5,
+        global_stale_symbol_pct=0.20,
+    )
+
+    market_stream = MarketStreamSkeleton(
+        symbols=symbols,
+        trading_mode=settings.mode,
+        watchdog=watchdog,
+        journal_queue=journal_queue,
+        reconnect_backoff_seconds=5,
+        max_reconnect_backoff_seconds=60,
+        log_throttle_seconds=10,
+    )
+
+    stop_event = asyncio.Event()
+
+    tasks = [
+        asyncio.create_task(
+            market_stream.run(stop_event),
+            name="MarketStreamSkeleton",
+        ),
+        asyncio.create_task(
+            watchdog_monitor(
+                watchdog=watchdog,
+                journal_queue=journal_queue,
+                stop_event=stop_event,
+            ),
+            name="WssWatchdogMonitor",
+        ),
+    ]
+
+    try:
+        await asyncio.gather(*tasks)
+
+    except KeyboardInterrupt:
+        logging.warning("MANUAL SHUTDOWN DETECTED")
+
+    except asyncio.CancelledError:
+        logging.warning("ASYNC TASK CANCELLED")
+        raise
+
+    finally:
+        logging.warning("V6 SKELETON SHUTDOWN STARTED")
+
+        stop_event.set()
+
+        for task in tasks:
+            task.cancel()
+
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+        position_supervisor.stop(timeout=10)
+
+        journal_queue.put_system_event(
+            event_type="V6_SKELETON_STOPPED",
+            severity="INFO",
+            message="V6 skeleton stopped",
+            details={},
+        )
+
+        journal_writer.stop(timeout=10)
+
+        logging.warning("V6 SKELETON SHUTDOWN FINISHED")
+
+
+def main():
+    try:
+        asyncio.run(async_main())
+
+    except KeyboardInterrupt:
+        logging.warning("V6 SKELETON STOPPED MANUALLY")
+
+
+if __name__ == "__main__":
+    main()

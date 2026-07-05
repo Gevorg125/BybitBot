@@ -2,15 +2,10 @@ import logging
 
 
 class MarketDataEngine:
-
     def __init__(self, exchange):
         self.exchange = exchange
 
     def get_features(self, symbol: str):
-        """
-        Returns normalized market features for alpha
-        """
-
         try:
             ticker = self.exchange.fetch_ticker(symbol)
 
@@ -20,19 +15,20 @@ class MarketDataEngine:
             volume = ticker.get("baseVolume")
 
             if price is None:
-                raise ValueError("No price data")
+                return None
 
-            features = {
+            return {
                 "symbol": symbol,
-                "price": price,
-                "bid": bid,
-                "ask": ask,
-                "spread": (ask - bid) if bid and ask else 0,
-                "volume": volume,
+                "price": float(price),
+                "bid": float(bid) if bid else 0.0,
+                "ask": float(ask) if ask else 0.0,
+                "spread": float(ask - bid) if bid and ask else 0.0,
+                "volume": float(volume) if volume else 0.0,
             }
 
-            return features
+        except KeyboardInterrupt:
+            raise
 
         except Exception as e:
-            logging.error(f"MARKET DATA ERROR {symbol}: {e}")
+            logging.warning(f"{symbol} | MARKET DATA ERROR: {e}")
             return None

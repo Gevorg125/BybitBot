@@ -6,7 +6,15 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 
 
 class Settings(BaseSettings):
+    # ======================================================
+    # MODE
+    # ======================================================
+
     trading_mode: str = "TESTNET"
+
+    # ======================================================
+    # BYBIT API KEYS
+    # ======================================================
 
     bybit_testnet_api_key: str = ""
     bybit_testnet_api_secret: str = ""
@@ -17,22 +25,88 @@ class Settings(BaseSettings):
     bybit_live_api_key: str = ""
     bybit_live_api_secret: str = ""
 
-    default_symbol: str = "BTC/USDT"
+    # ======================================================
+    # SYMBOLS / MARKET
+    # ======================================================
+
+    trading_symbols: str = "BTC/USDT:USDT,ETH/USDT:USDT"
+
+    default_symbol: str = "BTC/USDT:USDT"
     default_timeframe: str = "1m"
-    default_order_size: float = 0.001
 
     enable_rate_limit: bool = True
     log_level: str = "INFO"
 
-    max_open_positions: int = 3
-    max_risk_per_trade: float = 0.02
-    max_daily_loss: float = 25.0
-
-    order_type: str = "market"
-    default_leverage: int = 1
-
     orderbook_depth: int = 20
     loop_interval_seconds: int = 2
+
+    # ======================================================
+    # EXCHANGE SETUP
+    # ======================================================
+
+    default_leverage: int = 1
+    max_time_drift_ms: int = 1500
+
+    # ======================================================
+    # DEMO REALISM
+    # ======================================================
+    # Если 0 — используется реальный equity с Bybit Demo.
+    # Если > 0 — бот рассчитывает размер позиции как будто капитал равен
+    # этому значению. Для честного теста под будущий депозит $500:
+    # SIMULATED_EQUITY_USDT=500
+
+    simulated_equity_usdt: float = 500.0
+
+    # ======================================================
+    # RISK ENGINE
+    # ======================================================
+
+    max_open_positions: int = 2
+    max_daily_loss_usdt: float = 15.0
+    max_total_exposure_pct: float = 0.30
+    max_symbol_exposure_pct: float = 0.15
+    max_used_margin_pct: float = 0.50
+    min_equity_usdt: float = 100.0
+
+    stop_after_failed_executions: int = 5
+
+    kill_switch_file: str = "STOP_TRADING.flag"
+
+    # ======================================================
+    # POSITION SIZING
+    # ======================================================
+
+    risk_per_trade_pct: float = 0.002
+    max_position_notional_pct: float = 0.05
+
+    # ======================================================
+    # EXECUTION
+    # ======================================================
+
+    order_type: str = "limit"
+    max_slippage_pct: float = 0.0005
+
+    atr_timeframe: str = "1m"
+    atr_period: int = 14
+    atr_sl_multiplier: float = 2.0
+    atr_tp_multiplier: float = 3.5
+
+    execution_verify_delay_seconds: float = 1.0
+    execution_verify_retries: int = 3
+
+    # ======================================================
+    # SYSTEM LOOP
+    # ======================================================
+
+    heartbeat_interval_seconds: int = 60
+    protection_audit_interval_seconds: int = 60
+    status_log_interval_seconds: int = 900
+
+    max_consecutive_loop_errors: int = 5
+
+    # ======================================================
+    # DATABASE
+    # ======================================================
 
     sqlite_database: str = "data/trading.db"
 
@@ -46,6 +120,14 @@ class Settings(BaseSettings):
     @property
     def mode(self) -> str:
         return self.trading_mode.upper().strip()
+
+    @property
+    def symbols(self) -> list[str]:
+        return [
+            symbol.strip()
+            for symbol in self.trading_symbols.split(",")
+            if symbol.strip()
+        ]
 
     @property
     def bybit_api_key(self) -> str:

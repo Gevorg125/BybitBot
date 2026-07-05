@@ -1,62 +1,104 @@
 import logging
+from dataclasses import dataclass
+
+
+@dataclass
+class AlphaResult:
+    signal: str
+    confidence: float
+    reason: str = "OK"
 
 
 class AlphaEngine:
+    """
+    Более строгий Alpha Engine.
 
-    def __init__(self):
-        pass
+    Старый вариант:
+    - складывал imbalance + spread + volume в один score;
+    - volume мог перекрыть плохой spread;
+    - сигнал мог появиться в плохой ликвидности.
 
-    def evaluate(self, features: dict):
+    Новый вариант:
+    - сначала hard filters;
+    - потом отдельная логика buy/sell;
+    - spread не добавляет score, а блокирует вход;
+    - volume не создает сигнал сам по себе;
+    - imbalance является главным сигналом, но только при нормальном spread.
+    """
 
+    def __init__(
+        self,
+        max_spread_pct: float = 0.00035,
+        buy_imbalance_threshold: float = 0.25,
+        sell_imbalance_threshold: float = -0.25,
+        min_volume: float = 0.0,
+    ):
+        self.max_spread_pct = max_spread_pct
+        self.buy_imbalance_threshold = buy_imbalance_threshold
+        self.sell_imbalance_threshold = sell_imbalance_threshold
+        self.min_volume = min_volume
+
+    def evaluate(self, features: dict) -> AlphaResult:
         try:
-            price = features.get("price", 0)
-            spread = features.get("spread", 0)
-            imbalance = features.get("imbalance", 0)
-            volume = features.get("volume", 0)
+            price = float(features.get("price") or features.get("mid_price") or 0)
+            spread = float(features.get("spread") or 0)
+            imbalance = float(features.get("imbalance") or 0)
+            volume = float(features.get("volume") or 0)
 
-            # -----------------------------
-            # SIGNAL LOGIC (ORDERFLOW EDGE)
-            # -----------------------------
+            if price <= 0:
+                return AlphaResult("HOLD", 0.0, "NO_PRICE")
 
-            score = 0.0
+            spread_pct = spread / price if price > 0 else 1.0
 
-            # 1. Orderbook imbalance (главный сигнал)
-            if imbalance > 0.2:
-                score += 1
-            elif imbalance < -0.2:
-                score -= 1
+            if spread <= 0:
+                return AlphaResult("HOLD", 0.0, "INVALID_SPREAD")
 
-            # 2. Spread filter (ликвидность)
-            if spread > 0:
-                if spread < price * 0.0005:
-                    score += 0.2
-                else:
-                    score -= 0.2
+            if spread_pct > self.max_spread_pct:
+                return AlphaResult(
+                    "HOLD",
+                    0.0,
+                    f"SPREAD_TOO_WIDE:{spread_pct:.6f}",
+                )
 
-            # 3. Volume confirmation
-            if volume and volume > 0:
-                score += 0.1
+            if volume < self.min_volume:
+                return AlphaResult("HOLD", 0.0, "LOW_VOLUME")
 
-            # -----------------------------
-            # DECISION LOGIC
-            # -----------------------------
+            if imbalance >= self.buy_imbalance_threshold:
+                confidence = self._confidence_from_imbalance(
+                    imbalance=imbalance,
+                    threshold=self.buy_imbalance_threshold,
+                )
 
-            if score >= 0.8:
-                return AlphaResult("BUY", min(0.95, score / 1.5))
+                return AlphaResult(
+                    "BUY",
+                    confidence,
+                    f"BUY_IMBALANCE:{imbalance:.4f}",
+                )
 
-            elif score <= -0.8:
-                return AlphaResult("SELL", min(0.95, abs(score) / 1.5))
+            if imbalance <= self.sell_imbalance_threshold:
+                confidence = self._confidence_from_imbalance(
+                    imbalance=abs(imbalance),
+                    threshold=abs(self.sell_imbalance_threshold),
+                )
 
-            else:
-                return AlphaResult("HOLD", 0.0)
+                return AlphaResult(
+                    "SELL",
+                    confidence,
+                    f"SELL_IMBALANCE:{imbalance:.4f}",
+                )
+
+            return AlphaResult("HOLD", 0.0, "NO_EDGE")
 
         except Exception as e:
             logging.error(f"ALPHA ENGINE ERROR: {e}")
-            return AlphaResult("HOLD", 0.0)
+            return AlphaResult("HOLD", 0.0, "ERROR")
 
+    def _confidence_from_imbalance(
+        self,
+        imbalance: float,
+        threshold: float,
+    ) -> float:
+        excess = max(0.0, imbalance - threshold)
+        confidence = 0.65 + min(0.30, excess)
 
-class AlphaResult:
-
-    def __init__(self, signal, confidence):
-        self.signal = signal
-        self.confidence = confidence
+        return min(0.95, confidence)
