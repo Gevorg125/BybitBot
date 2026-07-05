@@ -1,6 +1,5 @@
 import asyncio
 import logging
-import threading
 from datetime import datetime, timezone
 
 from config.settings import settings
@@ -9,12 +8,14 @@ from exchange.exchange_factory import ExchangeFactory
 
 from core.journal_queue import JournalQueue
 from core.journal_writer import JournalWriter
+from core.market_buffers import MarketBufferStore
 from core.market_stream_skeleton import MarketStreamSkeleton
 from core.position_supervisor import PositionSupervisor
 from core.wss_watchdog import WssWatchdog
 
 
 WATCHDOG_LOG_INTERVAL_SECONDS = 30
+BUFFER_LOG_INTERVAL_SECONDS = 30
 
 
 def print_startup_banner(symbols: list[str]):
@@ -26,6 +27,7 @@ def print_startup_banner(symbols: list[str]):
     print("NO ORDERS WILL BE SENT")
     print("NO POSITIONS WILL BE CLOSED")
     print("NO TP/SL WILL BE CHANGED")
+    print("MARKET BUFFERS: ENABLED")
     print("SYMBOLS:")
     for symbol in symbols:
         print(f" - {symbol}")
@@ -73,6 +75,41 @@ async def watchdog_monitor(
         await sleep_or_stop(stop_event, WATCHDOG_LOG_INTERVAL_SECONDS)
 
 
+async def buffer_monitor(
+    market_buffer_store: MarketBufferStore,
+    symbols: list[str],
+    journal_queue: JournalQueue,
+    stop_event: asyncio.Event,
+):
+    while not stop_event.is_set():
+        details = {}
+
+        for symbol in symbols:
+            description = market_buffer_store.describe_symbol(symbol)
+            details[symbol] = description
+
+            logging.info(
+                "BUFFER SNAPSHOT | "
+                f"{symbol} | "
+                f"count={description.get('count')} | "
+                f"version={description.get('buffer_version')} | "
+                f"aligned={description.get('is_time_aligned')} | "
+                f"warmed={description.get('is_warmed_up')} | "
+                f"can_trade={description.get('can_trade')} | "
+                f"synthetic_ratio={description.get('synthetic_ratio')} | "
+                f"last_ts={description.get('last_timestamp_ms')}"
+            )
+
+        journal_queue.put_system_event(
+            event_type="MARKET_BUFFER_SNAPSHOT",
+            severity="INFO",
+            message="Market buffer snapshot",
+            details=details,
+        )
+
+        await sleep_or_stop(stop_event, BUFFER_LOG_INTERVAL_SECONDS)
+
+
 async def sleep_or_stop(stop_event: asyncio.Event, seconds: float):
     deadline = asyncio.get_running_loop().time() + seconds
 
@@ -107,6 +144,7 @@ async def async_main():
     logging.warning("LAUNCHING V6 SKELETON IN READ-ONLY MODE")
     logging.warning(f"UTC TIME: {datetime.now(timezone.utc).isoformat()}")
     logging.warning("NO ORDER EXECUTION IS ENABLED")
+    logging.warning("MARKET BUFFERS ENABLED")
     logging.warning("==================================================")
 
     exchange = ExchangeFactory.create()
@@ -128,6 +166,7 @@ async def async_main():
             "mode": settings.mode,
             "symbols": symbols,
             "read_only": True,
+            "market_buffers_enabled": True,
         },
     )
 
@@ -145,11 +184,30 @@ async def async_main():
         global_stale_symbol_pct=0.20,
     )
 
+    market_buffer_store = MarketBufferStore(
+        symbols=symbols,
+        buffer_size=300,
+        interval_ms=60_000,
+        indicator_min_ready_candles=3,
+        max_consecutive_synthetic_candles=3,
+        max_synthetic_candle_ratio=0.10,
+        synthetic_ratio_lookback=60,
+        allow_synthetic_overwrite=True,
+        synthetic_overwrite_window_seconds=5,
+        max_market_data_stale_seconds=5,
+    )
+
+    logging.warning(
+        "V6 SKELETON BUFFER SETTINGS | "
+        "indicator_min_ready_candles=3 for short S1 test only"
+    )
+
     market_stream = MarketStreamSkeleton(
         symbols=symbols,
         trading_mode=settings.mode,
         watchdog=watchdog,
         journal_queue=journal_queue,
+        market_buffer_store=market_buffer_store,
         reconnect_backoff_seconds=5,
         max_reconnect_backoff_seconds=60,
         log_throttle_seconds=10,
@@ -169,6 +227,15 @@ async def async_main():
                 stop_event=stop_event,
             ),
             name="WssWatchdogMonitor",
+        ),
+        asyncio.create_task(
+            buffer_monitor(
+                market_buffer_store=market_buffer_store,
+                symbols=symbols,
+                journal_queue=journal_queue,
+                stop_event=stop_event,
+            ),
+            name="MarketBufferMonitor",
         ),
     ]
 
@@ -198,7 +265,9 @@ async def async_main():
             event_type="V6_SKELETON_STOPPED",
             severity="INFO",
             message="V6 skeleton stopped",
-            details={},
+            details={
+                "market_buffers_enabled": True,
+            },
         )
 
         journal_writer.stop(timeout=10)

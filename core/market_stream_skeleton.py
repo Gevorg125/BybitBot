@@ -11,12 +11,13 @@ import aiohttp
 from aiohttp.resolver import ThreadedResolver
 
 from core.journal_queue import JournalQueue
+from core.market_buffers import MarketBufferStore, MarketCandle, now_ms
 from core.wss_watchdog import WssWatchdog
 
 
 class MarketStreamSkeleton:
     """
-    S0 WebSocket skeleton.
+    S0/S1 WebSocket skeleton.
 
     Важно:
     - только public market data;
@@ -25,12 +26,10 @@ class MarketStreamSkeleton:
     - никаких сигналов;
     - никаких изменений позиций.
 
-    Windows note:
-    aiohttp может использовать aiodns, который иногда падает с:
-    "Could not contact DNS servers".
-
-    Поэтому S0 принудительно использует ThreadedResolver,
-    то есть системный DNS resolver Windows.
+    S1:
+    - ticker updates пишутся в MarketBufferStore;
+    - live kline хранится как current_in_progress_candle;
+    - closed kline confirm=True пишется в finalized buffer.
     """
 
     MAINNET_PUBLIC_LINEAR_WS = "wss://stream.bybit.com/v5/public/linear"
@@ -42,6 +41,7 @@ class MarketStreamSkeleton:
         trading_mode: str,
         watchdog: WssWatchdog,
         journal_queue: Optional[JournalQueue] = None,
+        market_buffer_store: Optional[MarketBufferStore] = None,
         reconnect_backoff_seconds: int = 5,
         max_reconnect_backoff_seconds: int = 60,
         log_throttle_seconds: int = 10,
@@ -50,6 +50,7 @@ class MarketStreamSkeleton:
         self.trading_mode = trading_mode.upper().strip()
         self.watchdog = watchdog
         self.journal_queue = journal_queue
+        self.market_buffer_store = market_buffer_store
 
         self.reconnect_backoff_seconds = reconnect_backoff_seconds
         self.max_reconnect_backoff_seconds = max_reconnect_backoff_seconds
@@ -256,13 +257,29 @@ class MarketStreamSkeleton:
             exchange_timestamp=exchange_timestamp,
         )
 
+        last_price = data.get("lastPrice") or data.get("last")
+        bid = data.get("bid1Price") or data.get("bid")
+        ask = data.get("ask1Price") or data.get("ask")
+
+        bid_float = self._safe_float_or_none(bid)
+        ask_float = self._safe_float_or_none(ask)
+        last_float = self._safe_float_or_none(last_price)
+
+        if self.market_buffer_store and (
+            bid_float is not None
+            or ask_float is not None
+            or last_float is not None
+        ):
+            self.market_buffer_store.update_ticker(
+                symbol=symbol,
+                bid=bid_float,
+                ask=ask_float,
+                last=last_float,
+            )
+
         key = f"ticker:{symbol}"
 
         if self._should_log(key):
-            last_price = data.get("lastPrice") or data.get("last")
-            bid = data.get("bid1Price") or data.get("bid")
-            ask = data.get("ask1Price") or data.get("ask")
-
             logging.info(
                 f"WSS TICKER | {symbol} | "
                 f"last={last_price} | bid={bid} | ask={ask}"
@@ -278,6 +295,7 @@ class MarketStreamSkeleton:
                     "bid": bid,
                     "ask": ask,
                     "topic": topic,
+                    "buffer_enabled": self.market_buffer_store is not None,
                 },
             )
 
@@ -295,12 +313,12 @@ class MarketStreamSkeleton:
         if not isinstance(data, list):
             data = [data]
 
-        for candle in data:
-            if not isinstance(candle, dict):
+        for candle_data in data:
+            if not isinstance(candle_data, dict):
                 continue
 
             exchange_timestamp = self._safe_int(
-                candle.get("timestamp")
+                candle_data.get("timestamp")
                 or message.get("ts")
                 or message.get("creationTime")
             )
@@ -311,16 +329,44 @@ class MarketStreamSkeleton:
                 exchange_timestamp=exchange_timestamp,
             )
 
-            confirm = bool(candle.get("confirm"))
-            start = candle.get("start")
-            close = candle.get("close")
+            confirm = bool(candle_data.get("confirm"))
+            start = candle_data.get("start")
+            close = candle_data.get("close")
+
+            buffer_result_action = "BUFFER_DISABLED"
+
+            if self.market_buffer_store:
+                candle = MarketCandle.from_dict(
+                    symbol=symbol,
+                    data={
+                        "start": candle_data.get("start"),
+                        "open": candle_data.get("open"),
+                        "high": candle_data.get("high"),
+                        "low": candle_data.get("low"),
+                        "close": candle_data.get("close"),
+                        "volume": candle_data.get("volume"),
+                        "confirm": confirm,
+                        "received_at_ms": now_ms(),
+                    },
+                    is_synthetic=False,
+                    is_final=confirm,
+                    source="WSS_KLINE",
+                )
+
+                buffer_result = self.market_buffer_store.append_or_update_candle(
+                    symbol=symbol,
+                    candle=candle,
+                )
+
+                buffer_result_action = buffer_result.action
 
             key = f"kline:{symbol}:closed" if confirm else f"kline:{symbol}:live"
 
             if confirm:
                 logging.info(
                     f"WSS KLINE CLOSED | {symbol} | "
-                    f"start={start} | close={close} | confirm={confirm}"
+                    f"start={start} | close={close} | confirm={confirm} | "
+                    f"buffer_action={buffer_result_action}"
                 )
 
                 self._emit_system_event(
@@ -333,13 +379,15 @@ class MarketStreamSkeleton:
                         "start": start,
                         "close": close,
                         "confirm": confirm,
+                        "buffer_action": buffer_result_action,
                     },
                 )
 
             elif self._should_log(key):
                 logging.info(
                     f"WSS KLINE LIVE | {symbol} | "
-                    f"start={start} | close={close} | confirm={confirm}"
+                    f"start={start} | close={close} | confirm={confirm} | "
+                    f"buffer_action={buffer_result_action}"
                 )
 
     def _build_topics(self) -> list[str]:
@@ -456,7 +504,17 @@ class MarketStreamSkeleton:
             if value is None or value == "":
                 return None
 
-            return int(value)
+            return int(float(value))
+
+        except Exception:
+            return None
+
+    def _safe_float_or_none(self, value) -> float | None:
+        try:
+            if value is None or value == "":
+                return None
+
+            return float(value)
 
         except Exception:
             return None
