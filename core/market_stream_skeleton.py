@@ -17,7 +17,7 @@ from core.wss_watchdog import WssWatchdog
 
 class MarketStreamSkeleton:
     """
-    S0/S1 WebSocket skeleton.
+    S0/S1/S2 WebSocket skeleton.
 
     Важно:
     - только public market data;
@@ -30,6 +30,11 @@ class MarketStreamSkeleton:
     - ticker updates пишутся в MarketBufferStore;
     - live kline хранится как current_in_progress_candle;
     - closed kline confirm=True пишется в finalized buffer.
+
+    S2:
+    - REST bootstrap загружает историю до WSS;
+    - WSS closed candles с timestamp <= bootstrap watermark игнорируются,
+      чтобы не дублировать уже загруженную историю.
     """
 
     MAINNET_PUBLIC_LINEAR_WS = "wss://stream.bybit.com/v5/public/linear"
@@ -42,6 +47,7 @@ class MarketStreamSkeleton:
         watchdog: WssWatchdog,
         journal_queue: Optional[JournalQueue] = None,
         market_buffer_store: Optional[MarketBufferStore] = None,
+        bootstrap_last_closed_timestamps: Optional[dict[str, int]] = None,
         reconnect_backoff_seconds: int = 5,
         max_reconnect_backoff_seconds: int = 60,
         log_throttle_seconds: int = 10,
@@ -51,6 +57,7 @@ class MarketStreamSkeleton:
         self.watchdog = watchdog
         self.journal_queue = journal_queue
         self.market_buffer_store = market_buffer_store
+        self.bootstrap_last_closed_timestamps = bootstrap_last_closed_timestamps or {}
 
         self.reconnect_backoff_seconds = reconnect_backoff_seconds
         self.max_reconnect_backoff_seconds = max_reconnect_backoff_seconds
@@ -118,6 +125,7 @@ class MarketStreamSkeleton:
                 "symbols": self.symbols,
                 "topics": topics,
                 "dns_resolver": "ThreadedResolver",
+                "bootstrap_last_closed_timestamps": self.bootstrap_last_closed_timestamps,
             },
         )
 
@@ -330,7 +338,7 @@ class MarketStreamSkeleton:
             )
 
             confirm = bool(candle_data.get("confirm"))
-            start = candle_data.get("start")
+            start = self._safe_int(candle_data.get("start"))
             close = candle_data.get("close")
 
             buffer_result_action = "BUFFER_DISABLED"
@@ -353,12 +361,18 @@ class MarketStreamSkeleton:
                     source="WSS_KLINE",
                 )
 
-                buffer_result = self.market_buffer_store.append_or_update_candle(
+                if confirm and self._is_bootstrap_duplicate(
                     symbol=symbol,
-                    candle=candle,
-                )
+                    timestamp_ms=candle.timestamp_ms,
+                ):
+                    buffer_result_action = "BOOTSTRAP_DUPLICATE_IGNORED"
+                else:
+                    buffer_result = self.market_buffer_store.append_or_update_candle(
+                        symbol=symbol,
+                        candle=candle,
+                    )
 
-                buffer_result_action = buffer_result.action
+                    buffer_result_action = buffer_result.action
 
             key = f"kline:{symbol}:closed" if confirm else f"kline:{symbol}:live"
 
@@ -389,6 +403,18 @@ class MarketStreamSkeleton:
                     f"start={start} | close={close} | confirm={confirm} | "
                     f"buffer_action={buffer_result_action}"
                 )
+
+    def _is_bootstrap_duplicate(
+        self,
+        symbol: str,
+        timestamp_ms: int,
+    ) -> bool:
+        watermark = self.bootstrap_last_closed_timestamps.get(symbol)
+
+        if watermark is None:
+            return False
+
+        return int(timestamp_ms) <= int(watermark)
 
     def _build_topics(self) -> list[str]:
         topics: list[str] = []

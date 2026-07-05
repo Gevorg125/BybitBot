@@ -6,6 +6,7 @@ from config.settings import settings
 from config.logging import configure_logging, get_today_log_path
 from exchange.exchange_factory import ExchangeFactory
 
+from core.bootstrap_scheduler import BootstrapScheduler
 from core.journal_queue import JournalQueue
 from core.journal_writer import JournalWriter
 from core.market_buffers import MarketBufferStore
@@ -16,6 +17,18 @@ from core.wss_watchdog import WssWatchdog
 
 WATCHDOG_LOG_INTERVAL_SECONDS = 30
 BUFFER_LOG_INTERVAL_SECONDS = 30
+
+BOOTSTRAP_TIMEFRAME = "1m"
+BOOTSTRAP_MIN_HISTORY_CANDLES = 120
+BOOTSTRAP_MAX_RETRIES = 3
+BOOTSTRAP_SYMBOL_RETRY_BACKOFF_SECONDS = 5
+BOOTSTRAP_RATE_LIMIT_SLEEP_SECONDS = 0.25
+
+BOOTSTRAP_BATCH_SIZE = 5
+BOOTSTRAP_BATCH_PAUSE_SECONDS = 10
+BOOTSTRAP_SYMBOL_PAUSE_SECONDS = 0.5
+
+INDICATOR_MIN_READY_CANDLES = 120
 
 
 def print_startup_banner(symbols: list[str]):
@@ -28,6 +41,7 @@ def print_startup_banner(symbols: list[str]):
     print("NO POSITIONS WILL BE CLOSED")
     print("NO TP/SL WILL BE CHANGED")
     print("MARKET BUFFERS: ENABLED")
+    print("REST BOOTSTRAP: ENABLED")
     print("SYMBOLS:")
     for symbol in symbols:
         print(f" - {symbol}")
@@ -145,6 +159,7 @@ async def async_main():
     logging.warning(f"UTC TIME: {datetime.now(timezone.utc).isoformat()}")
     logging.warning("NO ORDER EXECUTION IS ENABLED")
     logging.warning("MARKET BUFFERS ENABLED")
+    logging.warning("REST BOOTSTRAP ENABLED")
     logging.warning("==================================================")
 
     exchange = ExchangeFactory.create()
@@ -167,28 +182,15 @@ async def async_main():
             "symbols": symbols,
             "read_only": True,
             "market_buffers_enabled": True,
+            "rest_bootstrap_enabled": True,
         },
-    )
-
-    position_supervisor = PositionSupervisor(
-        exchange=exchange,
-        configured_symbols=symbols,
-        journal_queue=journal_queue,
-        refresh_interval_seconds=30,
-    )
-    position_supervisor.start()
-
-    watchdog = WssWatchdog(
-        symbols=symbols,
-        max_stale_seconds=5,
-        global_stale_symbol_pct=0.20,
     )
 
     market_buffer_store = MarketBufferStore(
         symbols=symbols,
         buffer_size=300,
         interval_ms=60_000,
-        indicator_min_ready_candles=3,
+        indicator_min_ready_candles=INDICATOR_MIN_READY_CANDLES,
         max_consecutive_synthetic_candles=3,
         max_synthetic_candle_ratio=0.10,
         synthetic_ratio_lookback=60,
@@ -197,9 +199,70 @@ async def async_main():
         max_market_data_stale_seconds=5,
     )
 
+    position_supervisor = PositionSupervisor(
+        exchange=exchange,
+        configured_symbols=symbols,
+        journal_queue=journal_queue,
+        refresh_interval_seconds=30,
+    )
+
+    position_supervisor.refresh_once()
+
+    bootstrap_scheduler = BootstrapScheduler(
+        exchange=exchange,
+        market_buffer_store=market_buffer_store,
+        symbols=symbols,
+        journal_queue=journal_queue,
+        timeframe=BOOTSTRAP_TIMEFRAME,
+        min_history_candles=BOOTSTRAP_MIN_HISTORY_CANDLES,
+        fetch_extra_candles=10,
+        max_retries=BOOTSTRAP_MAX_RETRIES,
+        symbol_retry_backoff_seconds=BOOTSTRAP_SYMBOL_RETRY_BACKOFF_SECONDS,
+        rate_limit_sleep_seconds=BOOTSTRAP_RATE_LIMIT_SLEEP_SECONDS,
+        batch_size=BOOTSTRAP_BATCH_SIZE,
+        batch_pause_seconds=BOOTSTRAP_BATCH_PAUSE_SECONDS,
+        symbol_pause_seconds=BOOTSTRAP_SYMBOL_PAUSE_SECONDS,
+    )
+
+    bootstrap_results = bootstrap_scheduler.run()
+    bootstrap_watermarks = bootstrap_scheduler.get_successful_watermarks(
+        bootstrap_results
+    )
+
+    successful_bootstrap_symbols = [
+        symbol for symbol, result in bootstrap_results.items()
+        if result.success
+    ]
+
+    failed_bootstrap_symbols = [
+        symbol for symbol, result in bootstrap_results.items()
+        if not result.success
+    ]
+
     logging.warning(
-        "V6 SKELETON BUFFER SETTINGS | "
-        "indicator_min_ready_candles=3 for short S1 test only"
+        "BOOTSTRAP SUMMARY | "
+        f"successful={successful_bootstrap_symbols} | "
+        f"failed={failed_bootstrap_symbols} | "
+        f"watermarks={bootstrap_watermarks}"
+    )
+
+    journal_queue.put_system_event(
+        event_type="BOOTSTRAP_SUMMARY",
+        severity="WARNING" if failed_bootstrap_symbols else "INFO",
+        message="Bootstrap summary",
+        details={
+            "successful": successful_bootstrap_symbols,
+            "failed": failed_bootstrap_symbols,
+            "watermarks": bootstrap_watermarks,
+        },
+    )
+
+    position_supervisor.start()
+
+    watchdog = WssWatchdog(
+        symbols=symbols,
+        max_stale_seconds=5,
+        global_stale_symbol_pct=0.20,
     )
 
     market_stream = MarketStreamSkeleton(
@@ -208,6 +271,7 @@ async def async_main():
         watchdog=watchdog,
         journal_queue=journal_queue,
         market_buffer_store=market_buffer_store,
+        bootstrap_last_closed_timestamps=bootstrap_watermarks,
         reconnect_backoff_seconds=5,
         max_reconnect_backoff_seconds=60,
         log_throttle_seconds=10,
@@ -267,6 +331,7 @@ async def async_main():
             message="V6 skeleton stopped",
             details={
                 "market_buffers_enabled": True,
+                "rest_bootstrap_enabled": True,
             },
         )
 
