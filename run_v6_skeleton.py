@@ -1,352 +1,893 @@
-import asyncio
-import logging
-from datetime import datetime, timezone
+from __future__ import annotations
 
-from config.settings import settings
-from config.logging import configure_logging, get_today_log_path
-from exchange.exchange_factory import ExchangeFactory
+import asyncio
+import inspect
+import logging
+import os
+import signal
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
 
 from core.bootstrap_scheduler import BootstrapScheduler
-from core.journal_queue import JournalQueue
-from core.journal_writer import JournalWriter
-from core.market_buffers import MarketBufferStore
 from core.market_stream_skeleton import MarketStreamSkeleton
-from core.position_supervisor import PositionSupervisor
-from core.wss_watchdog import WssWatchdog
+from core.readiness_gate import SignalReadinessGate
 
 
-WATCHDOG_LOG_INTERVAL_SECONDS = 30
-BUFFER_LOG_INTERVAL_SECONDS = 30
+TRADING_MODE = "DEMO"
+READ_ONLY = True
 
-BOOTSTRAP_TIMEFRAME = "1m"
-BOOTSTRAP_MIN_HISTORY_CANDLES = 120
-BOOTSTRAP_MAX_RETRIES = 3
-BOOTSTRAP_SYMBOL_RETRY_BACKOFF_SECONDS = 5
-BOOTSTRAP_RATE_LIMIT_SLEEP_SECONDS = 0.25
+SYMBOLS = [
+    "BTC/USDT:USDT",
+    "ETH/USDT:USDT",
+]
 
-BOOTSTRAP_BATCH_SIZE = 5
-BOOTSTRAP_BATCH_PAUSE_SECONDS = 10
-BOOTSTRAP_SYMBOL_PAUSE_SECONDS = 0.5
+TIMEFRAME = "1m"
+MIN_HISTORY_CANDLES = 120
+BOOTSTRAP_FETCH_LIMIT = 130
 
-INDICATOR_MIN_READY_CANDLES = 120
+LOG_DIR = Path("logs")
+DAILY_LOG_DIR = LOG_DIR / "daily"
 
 
-def print_startup_banner(symbols: list[str]):
+def setup_logging() -> logging.Logger:
+    LOG_DIR.mkdir(parents=True, exist_ok=True)
+    DAILY_LOG_DIR.mkdir(parents=True, exist_ok=True)
+
+    today = datetime.now().strftime("%Y-%m-%d")
+
+    log_file = LOG_DIR / "trading.log"
+    daily_log_file = DAILY_LOG_DIR / f"trading_{today}.log"
+
+    root_logger = logging.getLogger()
+    root_logger.setLevel(logging.INFO)
+
+    for handler in list(root_logger.handlers):
+        root_logger.removeHandler(handler)
+
+    formatter = logging.Formatter(
+        "%(asctime)s | %(levelname)s | %(threadName)s | %(message)s"
+    )
+
+    console_handler = logging.StreamHandler(sys.stdout)
+    console_handler.setLevel(logging.INFO)
+    console_handler.setFormatter(formatter)
+
+    file_handler = logging.FileHandler(log_file, encoding="utf-8")
+    file_handler.setLevel(logging.INFO)
+    file_handler.setFormatter(formatter)
+
+    daily_file_handler = logging.FileHandler(daily_log_file, encoding="utf-8")
+    daily_file_handler.setLevel(logging.INFO)
+    daily_file_handler.setFormatter(formatter)
+
+    root_logger.addHandler(console_handler)
+    root_logger.addHandler(file_handler)
+    root_logger.addHandler(daily_file_handler)
+
+    return logging.getLogger("v6_skeleton")
+
+
+def print_banner() -> None:
     print("====================================")
     print("   BYBIT QUANT SYSTEM — V6 SKELETON")
     print("====================================")
-    print(f"TRADING MODE: {settings.mode}")
+    print(f"TRADING MODE: {TRADING_MODE}")
     print("MODE: READ-ONLY SKELETON")
     print("NO ORDERS WILL BE SENT")
     print("NO POSITIONS WILL BE CLOSED")
     print("NO TP/SL WILL BE CHANGED")
     print("MARKET BUFFERS: ENABLED")
     print("REST BOOTSTRAP: ENABLED")
+    print("SIGNAL READINESS GATE: ENABLED")
     print("SYMBOLS:")
-    for symbol in symbols:
+    for symbol in SYMBOLS:
         print(f" - {symbol}")
     print("LOG FILES:")
     print(" - logs/trading.log")
-    print(f" - {get_today_log_path()}")
+    print(f" - {DAILY_LOG_DIR.resolve()}\\trading_YYYY-MM-DD.log")
     print("SYSTEM EVENTS:")
     print(" - logs/daily/system_events_YYYY-MM-DD.csv")
     print("====================================")
 
 
-async def watchdog_monitor(
-    watchdog: WssWatchdog,
-    journal_queue: JournalQueue,
-    stop_event: asyncio.Event,
-):
-    while not stop_event.is_set():
-        snapshot = watchdog.snapshot()
-
-        logging.info(
-            "WSS WATCHDOG | "
-            f"total={snapshot.total_symbols} | "
-            f"fresh={len(snapshot.fresh_symbols)} | "
-            f"stale={len(snapshot.stale_symbols)} | "
-            f"never_seen={len(snapshot.never_seen_symbols)} | "
-            f"stale_pct={snapshot.stale_pct:.2f} | "
-            f"global_stale={snapshot.is_global_stale}"
-        )
-
-        journal_queue.put_system_event(
-            event_type="WSS_WATCHDOG_SNAPSHOT",
-            severity="WARNING" if snapshot.is_global_stale else "INFO",
-            message="Watchdog snapshot",
-            details={
-                "total_symbols": snapshot.total_symbols,
-                "fresh_symbols": snapshot.fresh_symbols,
-                "stale_symbols": snapshot.stale_symbols,
-                "never_seen_symbols": snapshot.never_seen_symbols,
-                "stale_pct": snapshot.stale_pct,
-                "is_global_stale": snapshot.is_global_stale,
-                "ages": snapshot.ages,
-            },
-        )
-
-        await sleep_or_stop(stop_event, WATCHDOG_LOG_INTERVAL_SECONDS)
+async def maybe_await(value: Any) -> Any:
+    if inspect.isawaitable(value):
+        return await value
+    return value
 
 
-async def buffer_monitor(
-    market_buffer_store: MarketBufferStore,
-    symbols: list[str],
-    journal_queue: JournalQueue,
-    stop_event: asyncio.Event,
-):
-    while not stop_event.is_set():
-        details = {}
+def get_field(obj: Any, name: str, default: Any = None) -> Any:
+    if obj is None:
+        return default
 
-        for symbol in symbols:
-            description = market_buffer_store.describe_symbol(symbol)
-            details[symbol] = description
+    if isinstance(obj, dict):
+        return obj.get(name, default)
 
-            logging.info(
-                "BUFFER SNAPSHOT | "
-                f"{symbol} | "
-                f"count={description.get('count')} | "
-                f"version={description.get('buffer_version')} | "
-                f"aligned={description.get('is_time_aligned')} | "
-                f"warmed={description.get('is_warmed_up')} | "
-                f"can_trade={description.get('can_trade')} | "
-                f"synthetic_ratio={description.get('synthetic_ratio')} | "
-                f"last_ts={description.get('last_timestamp_ms')}"
+    return getattr(obj, name, default)
+
+
+def get_first_field(obj: Any, names: list[str], default: Any = None) -> Any:
+    for name in names:
+        value = get_field(obj, name, None)
+        if value is not None:
+            return value
+
+    return default
+
+
+def to_int_or_none(value: Any) -> int | None:
+    if value is None:
+        return None
+
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def normalize_bootstrap_result(
+    raw_result: Any,
+    *,
+    logger: logging.Logger,
+) -> tuple[list[str], list[str], dict[str, int]]:
+    successful_symbols: list[str] = []
+    failed_symbols: list[str] = []
+    watermarks: dict[str, int] = {}
+
+    direct_successful = get_first_field(
+        raw_result,
+        ["successful_symbols", "successful", "ok_symbols"],
+        None,
+    )
+
+    direct_failed = get_first_field(
+        raw_result,
+        ["failed_symbols", "failed", "error_symbols"],
+        None,
+    )
+
+    direct_watermarks = get_first_field(
+        raw_result,
+        ["watermarks", "bootstrap_watermarks", "symbol_watermarks"],
+        None,
+    )
+
+    if direct_successful is not None:
+        if isinstance(direct_successful, dict):
+            successful_symbols = list(direct_successful.keys())
+        else:
+            successful_symbols = list(direct_successful)
+
+    if direct_failed is not None:
+        if isinstance(direct_failed, dict):
+            failed_symbols = list(direct_failed.keys())
+        else:
+            failed_symbols = list(direct_failed)
+
+    if isinstance(direct_watermarks, dict):
+        for symbol, timestamp in direct_watermarks.items():
+            ts = to_int_or_none(timestamp)
+            if ts is not None:
+                watermarks[str(symbol)] = ts
+
+    result_items = get_first_field(
+        raw_result,
+        ["results", "symbol_results", "symbols", "by_symbol"],
+        None,
+    )
+
+    if result_items is None and isinstance(raw_result, dict):
+        if any(_looks_like_bootstrap_symbol_result(value) for value in raw_result.values()):
+            result_items = raw_result
+
+    if isinstance(result_items, dict):
+        for fallback_symbol, symbol_result in result_items.items():
+            symbol = str(
+                get_first_field(
+                    symbol_result,
+                    ["symbol", "market", "instrument"],
+                    fallback_symbol,
+                )
             )
 
-        journal_queue.put_system_event(
-            event_type="MARKET_BUFFER_SNAPSHOT",
-            severity="INFO",
-            message="Market buffer snapshot",
-            details=details,
-        )
+            success = bool(get_first_field(symbol_result, ["success", "ok"], False))
 
-        await sleep_or_stop(stop_event, BUFFER_LOG_INTERVAL_SECONDS)
+            if success and symbol not in successful_symbols:
+                successful_symbols.append(symbol)
 
+            if not success and symbol not in failed_symbols:
+                failed_symbols.append(symbol)
 
-async def sleep_or_stop(stop_event: asyncio.Event, seconds: float):
-    deadline = asyncio.get_running_loop().time() + seconds
+            watermark = to_int_or_none(
+                get_first_field(
+                    symbol_result,
+                    [
+                        "last_closed_candle_timestamp_ms",
+                        "last_ts",
+                        "last_timestamp_ms",
+                        "watermark_ts",
+                        "timestamp_ms",
+                    ],
+                    None,
+                )
+            )
 
-    while asyncio.get_running_loop().time() < deadline:
-        if stop_event.is_set():
-            return
+            if watermark is not None:
+                watermarks[symbol] = watermark
 
-        await asyncio.sleep(0.2)
+    elif isinstance(result_items, list):
+        for symbol_result in result_items:
+            symbol = str(
+                get_first_field(
+                    symbol_result,
+                    ["symbol", "market", "instrument"],
+                    "",
+                )
+            )
 
+            if not symbol:
+                continue
 
-async def async_main():
-    log_level = getattr(logging, settings.log_level.upper(), logging.INFO)
+            success = bool(get_first_field(symbol_result, ["success", "ok"], False))
 
-    configure_logging(
-        log_file="trading.log",
-        daily_prefix="trading",
-        level=log_level,
+            if success and symbol not in successful_symbols:
+                successful_symbols.append(symbol)
+
+            if not success and symbol not in failed_symbols:
+                failed_symbols.append(symbol)
+
+            watermark = to_int_or_none(
+                get_first_field(
+                    symbol_result,
+                    [
+                        "last_closed_candle_timestamp_ms",
+                        "last_ts",
+                        "last_timestamp_ms",
+                        "watermark_ts",
+                        "timestamp_ms",
+                    ],
+                    None,
+                )
+            )
+
+            if watermark is not None:
+                watermarks[symbol] = watermark
+
+    if not successful_symbols and watermarks:
+        successful_symbols = list(watermarks.keys())
+
+    failed_symbols = [
+        symbol
+        for symbol in failed_symbols
+        if symbol not in set(successful_symbols)
+    ]
+
+    logger.info(
+        "BOOTSTRAP RESULT NORMALIZED | successful=%s | failed=%s | watermarks=%s | raw_type=%s",
+        successful_symbols,
+        failed_symbols,
+        watermarks,
+        type(raw_result).__name__,
     )
 
-    settings.validate_exchange_credentials()
+    return successful_symbols, failed_symbols, watermarks
 
-    symbols = settings.symbols
 
-    if not symbols:
-        raise RuntimeError(
-            "No trading symbols configured. Check TRADING_SYMBOLS in .env"
+def _looks_like_bootstrap_symbol_result(value: Any) -> bool:
+    if value is None:
+        return False
+
+    if isinstance(value, dict):
+        return "success" in value or "last_closed_candle_timestamp_ms" in value
+
+    return hasattr(value, "success") or hasattr(value, "last_closed_candle_timestamp_ms")
+
+
+def create_exchange(logger: logging.Logger) -> Any:
+    """
+    Uses existing project exchange factory/client when available.
+    Falls back to ccxt.bybit for REST OHLCV bootstrap.
+
+    This function does NOT place orders.
+    """
+
+    try:
+        import exchange.bybit_client as bybit_client_module
+
+        factory_names = [
+            "create_exchange",
+            "create_bybit_exchange",
+            "build_exchange",
+            "build_bybit_exchange",
+            "create_client",
+            "create_bybit_client",
+        ]
+
+        for factory_name in factory_names:
+            factory = getattr(bybit_client_module, factory_name, None)
+            if not callable(factory):
+                continue
+
+            for kwargs in [
+                {"mode": TRADING_MODE},
+                {"trading_mode": TRADING_MODE},
+                {"demo": True},
+                {},
+            ]:
+                try:
+                    client = factory(**kwargs)
+                    exchange = unwrap_exchange(client)
+                    if exchange is not None:
+                        logger.info("Bybit exchange mode: %s", TRADING_MODE)
+                        return exchange
+                except TypeError:
+                    continue
+
+        client_class = getattr(bybit_client_module, "BybitClient", None)
+        if client_class is not None:
+            for kwargs in [
+                {"mode": TRADING_MODE},
+                {"trading_mode": TRADING_MODE},
+                {"demo": True},
+                {},
+            ]:
+                try:
+                    client = client_class(**kwargs)
+                    exchange = unwrap_exchange(client)
+                    if exchange is not None:
+                        logger.info("Bybit exchange mode: %s", TRADING_MODE)
+                        return exchange
+                except TypeError:
+                    continue
+
+    except Exception:
+        logger.exception("PROJECT BYBIT CLIENT LOAD FAILED, FALLING BACK TO CCXT")
+
+    try:
+        import ccxt.async_support as ccxt
+
+        exchange = ccxt.bybit(
+            {
+                "apiKey": os.getenv("BYBIT_API_KEY", ""),
+                "secret": os.getenv("BYBIT_API_SECRET", ""),
+                "enableRateLimit": True,
+                "options": {
+                    "defaultType": "swap",
+                    "adjustForTimeDifference": True,
+                },
+            }
         )
 
-    print_startup_banner(symbols)
+        logger.warning(
+            "USING DIRECT CCXT BYBIT FALLBACK | mode=%s | read_only=%s",
+            TRADING_MODE,
+            READ_ONLY,
+        )
 
-    logging.warning("==================================================")
-    logging.warning("LAUNCHING V6 SKELETON IN READ-ONLY MODE")
-    logging.warning(f"UTC TIME: {datetime.now(timezone.utc).isoformat()}")
-    logging.warning("NO ORDER EXECUTION IS ENABLED")
-    logging.warning("MARKET BUFFERS ENABLED")
-    logging.warning("REST BOOTSTRAP ENABLED")
-    logging.warning("==================================================")
+        return exchange
 
-    exchange = ExchangeFactory.create()
+    except Exception as exc:
+        raise RuntimeError("Unable to create Bybit exchange/client") from exc
 
-    journal_queue = JournalQueue(max_size=10000)
 
-    journal_writer = JournalWriter(
-        journal_queue=journal_queue,
-        flush_interval_seconds=2,
-        batch_size=500,
+def unwrap_exchange(client_or_exchange: Any) -> Any:
+    if client_or_exchange is None:
+        return None
+
+    if hasattr(client_or_exchange, "fetch_ohlcv"):
+        return client_or_exchange
+
+    for attr in ["exchange", "client", "_exchange", "_client"]:
+        candidate = getattr(client_or_exchange, attr, None)
+        if candidate is not None and hasattr(candidate, "fetch_ohlcv"):
+            return candidate
+
+    return client_or_exchange
+
+
+def create_market_buffers(logger: logging.Logger) -> Any:
+    from core.market_buffers import MarketBufferStore
+
+    attempts = [
+        {
+            "symbols": SYMBOLS,
+            "timeframe": TIMEFRAME,
+            "min_history_candles": MIN_HISTORY_CANDLES,
+        },
+        {
+            "symbols": SYMBOLS,
+            "timeframe": TIMEFRAME,
+            "warmup_candles": MIN_HISTORY_CANDLES,
+        },
+        {
+            "symbols": SYMBOLS,
+            "min_history_candles": MIN_HISTORY_CANDLES,
+        },
+        {
+            "symbols": SYMBOLS,
+        },
+        {},
+    ]
+
+    for kwargs in attempts:
+        try:
+            store = MarketBufferStore(**kwargs)
+            logger.info("MARKET BUFFER STORE CREATED | kwargs=%s", kwargs)
+            return store
+        except TypeError:
+            continue
+
+    raise RuntimeError("Unable to create MarketBufferStore with known constructor patterns")
+
+
+def filter_constructor_kwargs(cls: Any, kwargs: dict[str, Any]) -> dict[str, Any]:
+    try:
+        signature = inspect.signature(cls)
+    except (TypeError, ValueError):
+        return dict(kwargs)
+
+    parameters = signature.parameters
+
+    accepts_var_kwargs = any(
+        parameter.kind == inspect.Parameter.VAR_KEYWORD
+        for parameter in parameters.values()
     )
-    journal_writer.start()
 
-    journal_queue.put_system_event(
-        event_type="V6_SKELETON_STARTED",
-        severity="INFO",
-        message="V6 skeleton started",
-        details={
-            "mode": settings.mode,
-            "symbols": symbols,
+    if accepts_var_kwargs:
+        return dict(kwargs)
+
+    accepted_names = {
+        name
+        for name, parameter in parameters.items()
+        if name != "self"
+        and parameter.kind
+        in {
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        }
+    }
+
+    return {
+        key: value
+        for key, value in kwargs.items()
+        if key in accepted_names
+    }
+
+
+def create_bootstrap_scheduler(
+    *,
+    exchange: Any,
+    market_buffer_store: Any,
+    logger: logging.Logger,
+) -> BootstrapScheduler:
+    common = {
+        "exchange": exchange,
+        "symbols": SYMBOLS,
+        "timeframe": TIMEFRAME,
+        "min_history_candles": MIN_HISTORY_CANDLES,
+        "fetch_limit": BOOTSTRAP_FETCH_LIMIT,
+        "limit": BOOTSTRAP_FETCH_LIMIT,
+        "batch_size": 5,
+    }
+
+    raw_attempts = [
+        {
+            **common,
+            "market_buffer_store": market_buffer_store,
+        },
+        {
+            **common,
+            "market_buffers": market_buffer_store,
+        },
+        {
+            **common,
+            "buffer_store": market_buffer_store,
+        },
+        {
+            **common,
+            "market_buffer_store": market_buffer_store,
+            "logger": logger,
+        },
+        {
+            **common,
+            "market_buffers": market_buffer_store,
+            "logger": logger,
+        },
+        {
+            **common,
+            "buffer_store": market_buffer_store,
+            "logger": logger,
+        },
+    ]
+
+    last_error: Exception | None = None
+
+    for raw_kwargs in raw_attempts:
+        kwargs = filter_constructor_kwargs(BootstrapScheduler, raw_kwargs)
+
+        if "exchange" not in kwargs:
+            continue
+
+        if not any(
+            key in kwargs
+            for key in ["market_buffer_store", "market_buffers", "buffer_store"]
+        ):
+            continue
+
+        try:
+            scheduler = BootstrapScheduler(**kwargs)
+            logger.info("BOOTSTRAP SCHEDULER CREATED | kwargs=%s", sorted(kwargs.keys()))
+            return scheduler
+        except TypeError as exc:
+            last_error = exc
+            continue
+        except Exception as exc:
+            last_error = exc
+            continue
+
+    fallback_attempts = [
+        {
+            "exchange": exchange,
+            "market_buffer_store": market_buffer_store,
+            "symbols": SYMBOLS,
+            "timeframe": TIMEFRAME,
+            "min_history_candles": MIN_HISTORY_CANDLES,
+            "batch_size": 5,
+        },
+        {
+            "exchange": exchange,
+            "market_buffer_store": market_buffer_store,
+            "symbols": SYMBOLS,
+            "timeframe": TIMEFRAME,
+            "min_history_candles": MIN_HISTORY_CANDLES,
+        },
+        {
+            "exchange": exchange,
+            "market_buffer_store": market_buffer_store,
+            "symbols": SYMBOLS,
+        },
+    ]
+
+    for kwargs in fallback_attempts:
+        try:
+            scheduler = BootstrapScheduler(**kwargs)
+            logger.info("BOOTSTRAP SCHEDULER CREATED | kwargs=%s", sorted(kwargs.keys()))
+            return scheduler
+        except Exception as exc:
+            last_error = exc
+            continue
+
+    raise RuntimeError(
+        f"Unable to create BootstrapScheduler with known constructor patterns: {last_error}"
+    )
+
+
+def create_position_supervisor(exchange: Any, logger: logging.Logger) -> Any:
+    try:
+        from core.position_supervisor import PositionSupervisor
+
+        attempts = [
+            {
+                "exchange": exchange,
+                "symbols": SYMBOLS,
+                "read_only": READ_ONLY,
+            },
+            {
+                "exchange": exchange,
+                "symbols": SYMBOLS,
+            },
+            {
+                "client": exchange,
+                "symbols": SYMBOLS,
+                "read_only": READ_ONLY,
+            },
+            {
+                "client": exchange,
+                "symbols": SYMBOLS,
+            },
+            {},
+        ]
+
+        for kwargs in attempts:
+            try:
+                supervisor = PositionSupervisor(**kwargs)
+                logger.info("POSITION SUPERVISOR CREATED | kwargs=%s", kwargs)
+                return supervisor
+            except TypeError:
+                continue
+
+        logger.warning("POSITION SUPERVISOR CONSTRUCTOR NOT MATCHED, USING NULL SUPERVISOR")
+        return NullPositionSupervisor()
+
+    except Exception:
+        logger.exception("POSITION SUPERVISOR LOAD FAILED, USING NULL SUPERVISOR")
+        return NullPositionSupervisor()
+
+
+class NullPositionSupervisor:
+    def __init__(self) -> None:
+        self._running = False
+
+    def start(self) -> None:
+        self._running = True
+        logging.getLogger("v6_skeleton").info("POSITION SUPERVISOR STARTED")
+
+    def stop(self) -> None:
+        self._running = False
+        logging.getLogger("v6_skeleton").info("POSITION SUPERVISOR STOPPED")
+
+    def get_snapshot(self) -> dict[str, Any]:
+        return {
+            "ok": True,
+            "active_positions": 0,
+            "active_symbols": [],
+            "open_orders": 0,
+            "open_order_symbols": [],
             "read_only": True,
-            "market_buffers_enabled": True,
-            "rest_bootstrap_enabled": True,
-        },
-    )
+        }
 
-    market_buffer_store = MarketBufferStore(
-        symbols=symbols,
-        buffer_size=300,
-        interval_ms=60_000,
-        indicator_min_ready_candles=INDICATOR_MIN_READY_CANDLES,
-        max_consecutive_synthetic_candles=3,
-        max_synthetic_candle_ratio=0.10,
-        synthetic_ratio_lookback=60,
-        allow_synthetic_overwrite=True,
-        synthetic_overwrite_window_seconds=5,
-        max_market_data_stale_seconds=5,
-    )
 
-    position_supervisor = PositionSupervisor(
-        exchange=exchange,
-        configured_symbols=symbols,
-        journal_queue=journal_queue,
-        refresh_interval_seconds=30,
-    )
+async def start_component(component: Any, logger: logging.Logger, name: str) -> None:
+    method = getattr(component, "start", None)
+    if callable(method):
+        await maybe_await(method())
+        return
 
-    position_supervisor.refresh_once()
+    logger.info("%s HAS NO START METHOD", name)
 
-    bootstrap_scheduler = BootstrapScheduler(
-        exchange=exchange,
-        market_buffer_store=market_buffer_store,
-        symbols=symbols,
-        journal_queue=journal_queue,
-        timeframe=BOOTSTRAP_TIMEFRAME,
-        min_history_candles=BOOTSTRAP_MIN_HISTORY_CANDLES,
-        fetch_extra_candles=10,
-        max_retries=BOOTSTRAP_MAX_RETRIES,
-        symbol_retry_backoff_seconds=BOOTSTRAP_SYMBOL_RETRY_BACKOFF_SECONDS,
-        rate_limit_sleep_seconds=BOOTSTRAP_RATE_LIMIT_SLEEP_SECONDS,
-        batch_size=BOOTSTRAP_BATCH_SIZE,
-        batch_pause_seconds=BOOTSTRAP_BATCH_PAUSE_SECONDS,
-        symbol_pause_seconds=BOOTSTRAP_SYMBOL_PAUSE_SECONDS,
-    )
 
-    bootstrap_results = bootstrap_scheduler.run()
-    bootstrap_watermarks = bootstrap_scheduler.get_successful_watermarks(
-        bootstrap_results
-    )
+async def stop_component(component: Any, logger: logging.Logger, name: str) -> None:
+    method = getattr(component, "stop", None)
+    if callable(method):
+        await maybe_await(method())
+        return
 
-    successful_bootstrap_symbols = [
-        symbol for symbol, result in bootstrap_results.items()
-        if result.success
-    ]
+    logger.info("%s HAS NO STOP METHOD", name)
 
-    failed_bootstrap_symbols = [
-        symbol for symbol, result in bootstrap_results.items()
-        if not result.success
-    ]
 
-    logging.warning(
-        "BOOTSTRAP SUMMARY | "
-        f"successful={successful_bootstrap_symbols} | "
-        f"failed={failed_bootstrap_symbols} | "
-        f"watermarks={bootstrap_watermarks}"
-    )
+def get_position_supervisor_snapshot(supervisor: Any) -> dict[str, Any]:
+    for method_name in ["get_snapshot", "snapshot", "get_state", "state"]:
+        method = getattr(supervisor, method_name, None)
+        if callable(method):
+            try:
+                snapshot = method()
+                if isinstance(snapshot, dict):
+                    return snapshot
 
-    journal_queue.put_system_event(
-        event_type="BOOTSTRAP_SUMMARY",
-        severity="WARNING" if failed_bootstrap_symbols else "INFO",
-        message="Bootstrap summary",
-        details={
-            "successful": successful_bootstrap_symbols,
-            "failed": failed_bootstrap_symbols,
-            "watermarks": bootstrap_watermarks,
-        },
-    )
+                if hasattr(snapshot, "to_dict") and callable(snapshot.to_dict):
+                    return dict(snapshot.to_dict())
 
-    position_supervisor.start()
+                return {
+                    "ok": True,
+                    "raw": str(snapshot),
+                }
+            except Exception as exc:
+                return {
+                    "ok": False,
+                    "error": repr(exc),
+                }
 
-    watchdog = WssWatchdog(
-        symbols=symbols,
-        max_stale_seconds=5,
-        global_stale_symbol_pct=0.20,
-    )
+    return {
+        "ok": True,
+    }
 
-    market_stream = MarketStreamSkeleton(
-        symbols=symbols,
-        trading_mode=settings.mode,
-        watchdog=watchdog,
-        journal_queue=journal_queue,
-        market_buffer_store=market_buffer_store,
-        bootstrap_last_closed_timestamps=bootstrap_watermarks,
-        reconnect_backoff_seconds=5,
-        max_reconnect_backoff_seconds=60,
-        log_throttle_seconds=10,
-    )
+
+async def close_exchange(exchange: Any, logger: logging.Logger) -> None:
+    close = getattr(exchange, "close", None)
+    if callable(close):
+        try:
+            await maybe_await(close())
+        except Exception:
+            logger.exception("EXCHANGE CLOSE FAILED")
+
+
+async def periodic_snapshots(
+    *,
+    stop_event: asyncio.Event,
+    market_stream: MarketStreamSkeleton,
+    logger: logging.Logger,
+    interval_seconds: float = 30.0,
+) -> None:
+    while not stop_event.is_set():
+        watchdog = market_stream.get_watchdog_snapshot()
+
+        logger.info(
+            "WSS WATCHDOG | total=%s | fresh=%s | stale=%s | never_seen=%s | stale_pct=%.2f | global_stale=%s",
+            watchdog["total"],
+            watchdog["fresh"],
+            watchdog["stale"],
+            watchdog["never_seen"],
+            watchdog["stale_pct"],
+            watchdog["global_stale"],
+        )
+
+        for symbol, snapshot in market_stream.get_buffer_snapshots().items():
+            logger.info(
+                "BUFFER SNAPSHOT | %s | count=%s | version=%s | aligned=%s | warmed=%s | can_trade=%s | synthetic_ratio=%s | last_ts=%s",
+                symbol,
+                snapshot.get("count"),
+                snapshot.get("version"),
+                snapshot.get("aligned"),
+                snapshot.get("warmed"),
+                snapshot.get("can_trade"),
+                snapshot.get("synthetic_ratio"),
+                snapshot.get("last_ts"),
+            )
+
+        await asyncio.sleep(interval_seconds)
+
+
+async def readiness_loop(
+    *,
+    stop_event: asyncio.Event,
+    readiness_gate: SignalReadinessGate,
+    market_stream: MarketStreamSkeleton,
+    position_supervisor: Any,
+    bootstrap_done: bool,
+    bootstrap_successful_symbols: list[str],
+    bootstrap_failed_symbols: list[str],
+    bootstrap_watermarks: dict[str, int],
+    interval_seconds: float = 10.0,
+) -> None:
+    while not stop_event.is_set():
+        supervisor_snapshot = get_position_supervisor_snapshot(position_supervisor)
+
+        readiness_gate.evaluate(
+            bootstrap_done=bootstrap_done,
+            bootstrap_successful_symbols=bootstrap_successful_symbols,
+            bootstrap_failed_symbols=bootstrap_failed_symbols,
+            bootstrap_watermarks=bootstrap_watermarks,
+            watchdog_snapshot=market_stream.get_watchdog_snapshot(),
+            buffer_snapshots=market_stream.get_buffer_snapshots(),
+            position_supervisor_snapshot=supervisor_snapshot,
+            position_supervisor_ok=bool(supervisor_snapshot.get("ok", True)),
+            read_only=READ_ONLY,
+        )
+
+        await asyncio.sleep(interval_seconds)
+
+
+async def main() -> None:
+    logger = setup_logging()
+    print_banner()
+
+    logger.warning("=" * 50)
+    logger.warning("LAUNCHING V6 SKELETON IN READ-ONLY MODE")
+    logger.warning("UTC TIME: %s", datetime.now(timezone.utc).isoformat())
+    logger.warning("NO ORDER EXECUTION IS ENABLED")
+    logger.warning("NO POSITIONS WILL BE CLOSED")
+    logger.warning("NO TP/SL WILL BE CHANGED")
+    logger.warning("MARKET BUFFERS ENABLED")
+    logger.warning("REST BOOTSTRAP ENABLED")
+    logger.warning("SIGNAL READINESS GATE ENABLED")
+    logger.warning("=" * 50)
 
     stop_event = asyncio.Event()
 
-    tasks = [
-        asyncio.create_task(
-            market_stream.run(stop_event),
-            name="MarketStreamSkeleton",
-        ),
-        asyncio.create_task(
-            watchdog_monitor(
-                watchdog=watchdog,
-                journal_queue=journal_queue,
-                stop_event=stop_event,
-            ),
-            name="WssWatchdogMonitor",
-        ),
-        asyncio.create_task(
-            buffer_monitor(
-                market_buffer_store=market_buffer_store,
-                symbols=symbols,
-                journal_queue=journal_queue,
-                stop_event=stop_event,
-            ),
-            name="MarketBufferMonitor",
-        ),
-    ]
+    loop = asyncio.get_running_loop()
+
+    for sig in [signal.SIGINT, signal.SIGTERM]:
+        try:
+            loop.add_signal_handler(sig, stop_event.set)
+        except NotImplementedError:
+            pass
+
+    exchange = create_exchange(logger)
+    market_buffer_store = create_market_buffers(logger)
+    position_supervisor = create_position_supervisor(exchange, logger)
+
+    bootstrap_done = False
+    bootstrap_successful_symbols: list[str] = []
+    bootstrap_failed_symbols: list[str] = []
+    bootstrap_watermarks: dict[str, int] = {}
+
+    market_stream: MarketStreamSkeleton | None = None
 
     try:
-        await asyncio.gather(*tasks)
+        await start_component(position_supervisor, logger, "POSITION SUPERVISOR")
 
-    except KeyboardInterrupt:
-        logging.warning("MANUAL SHUTDOWN DETECTED")
-
-    except asyncio.CancelledError:
-        logging.warning("ASYNC TASK CANCELLED")
-        raise
-
-    finally:
-        logging.warning("V6 SKELETON SHUTDOWN STARTED")
-
-        stop_event.set()
-
-        for task in tasks:
-            task.cancel()
-
-        await asyncio.gather(*tasks, return_exceptions=True)
-
-        position_supervisor.stop(timeout=10)
-
-        journal_queue.put_system_event(
-            event_type="V6_SKELETON_STOPPED",
-            severity="INFO",
-            message="V6 skeleton stopped",
-            details={
-                "market_buffers_enabled": True,
-                "rest_bootstrap_enabled": True,
-            },
+        bootstrap = create_bootstrap_scheduler(
+            exchange=exchange,
+            market_buffer_store=market_buffer_store,
+            logger=logger,
         )
 
-        journal_writer.stop(timeout=10)
+        bootstrap_run_result = bootstrap.run()
+        bootstrap_result = await maybe_await(bootstrap_run_result)
 
-        logging.warning("V6 SKELETON SHUTDOWN FINISHED")
+        (
+            bootstrap_successful_symbols,
+            bootstrap_failed_symbols,
+            bootstrap_watermarks,
+        ) = normalize_bootstrap_result(
+            bootstrap_result,
+            logger=logger,
+        )
 
+        bootstrap_done = True
 
-def main():
-    try:
-        asyncio.run(async_main())
+        logger.warning(
+            "BOOTSTRAP SUMMARY | successful=%s | failed=%s | watermarks=%s",
+            bootstrap_successful_symbols,
+            bootstrap_failed_symbols,
+            bootstrap_watermarks,
+        )
 
-    except KeyboardInterrupt:
-        logging.warning("V6 SKELETON STOPPED MANUALLY")
+        readiness_gate = SignalReadinessGate(
+            symbols=SYMBOLS,
+            logger=logger,
+            log_every_evaluation=True,
+        )
+
+        market_stream = MarketStreamSkeleton(
+            symbols=SYMBOLS,
+            market_buffers=market_buffer_store,
+            bootstrap_watermarks=bootstrap_watermarks,
+            timeframe=TIMEFRAME,
+            logger=logger,
+        )
+
+        stream_task = asyncio.create_task(
+            market_stream.run(stop_event),
+            name="market_stream",
+        )
+
+        snapshots_task = asyncio.create_task(
+            periodic_snapshots(
+                stop_event=stop_event,
+                market_stream=market_stream,
+                logger=logger,
+                interval_seconds=30.0,
+            ),
+            name="periodic_snapshots",
+        )
+
+        readiness_task = asyncio.create_task(
+            readiness_loop(
+                stop_event=stop_event,
+                readiness_gate=readiness_gate,
+                market_stream=market_stream,
+                position_supervisor=position_supervisor,
+                bootstrap_done=bootstrap_done,
+                bootstrap_successful_symbols=bootstrap_successful_symbols,
+                bootstrap_failed_symbols=bootstrap_failed_symbols,
+                bootstrap_watermarks=bootstrap_watermarks,
+                interval_seconds=10.0,
+            ),
+            name="readiness_loop",
+        )
+
+        await stop_event.wait()
+
+        for task in [stream_task, snapshots_task, readiness_task]:
+            task.cancel()
+
+        await asyncio.gather(
+            stream_task,
+            snapshots_task,
+            readiness_task,
+            return_exceptions=True,
+        )
+
+    except asyncio.CancelledError:
+        logger.warning("ASYNC TASK CANCELLED")
+        raise
+    finally:
+        logger.warning("V6 SKELETON SHUTDOWN STARTED")
+
+        if market_stream is not None:
+            await market_stream.stop()
+
+        await stop_component(position_supervisor, logger, "POSITION SUPERVISOR")
+        await close_exchange(exchange, logger)
+
+        logger.warning("V6 SKELETON SHUTDOWN FINISHED")
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        logging.getLogger("v6_skeleton").warning("V6 SKELETON STOPPED MANUALLY")

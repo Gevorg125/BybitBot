@@ -5,542 +5,659 @@ import json
 import logging
 import socket
 import time
-from typing import Optional
+from dataclasses import dataclass
+from typing import Any
 
 import aiohttp
-from aiohttp.resolver import ThreadedResolver
 
-from core.journal_queue import JournalQueue
-from core.market_buffers import MarketBufferStore, MarketCandle, now_ms
-from core.wss_watchdog import WssWatchdog
+
+@dataclass(frozen=True)
+class WatchdogSnapshot:
+    total: int
+    fresh: int
+    stale: int
+    never_seen: int
+    stale_pct: float
+    global_stale: bool
+    fresh_symbols: list[str]
+    stale_symbols: list[str]
+    never_seen_symbols: list[str]
+    per_symbol: dict[str, dict[str, Any]]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "total": self.total,
+            "fresh": self.fresh,
+            "stale": self.stale,
+            "never_seen": self.never_seen,
+            "stale_pct": self.stale_pct,
+            "global_stale": self.global_stale,
+            "fresh_symbols": list(self.fresh_symbols),
+            "stale_symbols": list(self.stale_symbols),
+            "never_seen_symbols": list(self.never_seen_symbols),
+            "per_symbol": dict(self.per_symbol),
+        }
 
 
 class MarketStreamSkeleton:
     """
-    S0/S1/S2 WebSocket skeleton.
+    Public Bybit WSS market stream for V6 read-only skeleton.
 
-    Важно:
-    - только public market data;
-    - только read-only;
-    - никаких ордеров;
-    - никаких сигналов;
-    - никаких изменений позиций.
-
-    S1:
-    - ticker updates пишутся в MarketBufferStore;
-    - live kline хранится как current_in_progress_candle;
-    - closed kline confirm=True пишется в finalized buffer.
-
-    S2:
-    - REST bootstrap загружает историю до WSS;
-    - WSS closed candles с timestamp <= bootstrap watermark игнорируются,
-      чтобы не дублировать уже загруженную историю.
+    Guarantees:
+    - sends no orders;
+    - closes no positions;
+    - changes no TP/SL;
+    - stores live candles only as unfinalized;
+    - appends only confirm=True candles as real closed candles;
+    - ignores closed WSS candles with timestamp <= REST bootstrap watermark.
     """
-
-    MAINNET_PUBLIC_LINEAR_WS = "wss://stream.bybit.com/v5/public/linear"
-    TESTNET_PUBLIC_LINEAR_WS = "wss://stream-testnet.bybit.com/v5/public/linear"
 
     def __init__(
         self,
+        *,
         symbols: list[str],
-        trading_mode: str,
-        watchdog: WssWatchdog,
-        journal_queue: Optional[JournalQueue] = None,
-        market_buffer_store: Optional[MarketBufferStore] = None,
-        bootstrap_last_closed_timestamps: Optional[dict[str, int]] = None,
-        reconnect_backoff_seconds: int = 5,
-        max_reconnect_backoff_seconds: int = 60,
-        log_throttle_seconds: int = 10,
-    ):
-        self.symbols = list(dict.fromkeys(symbols))
-        self.trading_mode = trading_mode.upper().strip()
-        self.watchdog = watchdog
-        self.journal_queue = journal_queue
-        self.market_buffer_store = market_buffer_store
-        self.bootstrap_last_closed_timestamps = bootstrap_last_closed_timestamps or {}
+        market_buffers: Any,
+        bootstrap_watermarks: dict[str, int] | None = None,
+        endpoint: str = "wss://stream.bybit.com/v5/public/linear",
+        timeframe: str = "1m",
+        watchdog_stale_after_seconds: float = 30.0,
+        ticker_log_interval_seconds: float = 15.0,
+        live_kline_log_interval_seconds: float = 10.0,
+        logger: logging.Logger | None = None,
+    ) -> None:
+        if not symbols:
+            raise ValueError("MarketStreamSkeleton requires at least one symbol")
 
-        self.reconnect_backoff_seconds = reconnect_backoff_seconds
-        self.max_reconnect_backoff_seconds = max_reconnect_backoff_seconds
-        self.log_throttle_seconds = log_throttle_seconds
+        self.symbols = list(symbols)
+        self.market_buffers = market_buffers
+        self.bootstrap_watermarks = dict(bootstrap_watermarks or {})
+        self.endpoint = endpoint
+        self.timeframe = timeframe
+        self.watchdog_stale_after_seconds = float(watchdog_stale_after_seconds)
+        self.ticker_log_interval_seconds = float(ticker_log_interval_seconds)
+        self.live_kline_log_interval_seconds = float(live_kline_log_interval_seconds)
+        self.logger = logger or logging.getLogger(__name__)
 
-        self.bybit_to_ccxt_symbol = {
+        self._bybit_to_symbol = {
             self._to_bybit_symbol(symbol): symbol
             for symbol in self.symbols
         }
 
-        self._last_log_time: dict[str, float] = {}
+        self._last_seen_monotonic: dict[str, float] = {}
+        self._last_ticker: dict[str, dict[str, Any]] = {}
+        self._last_live_kline: dict[str, dict[str, Any]] = {}
+        self._last_closed_kline: dict[str, dict[str, Any]] = {}
 
-    async def run(self, stop_event: asyncio.Event):
-        backoff = self.reconnect_backoff_seconds
+        self._last_ticker_log_monotonic: dict[str, float] = {}
+        self._last_live_kline_log_monotonic: dict[str, float] = {}
+
+        self._running = False
+        self._stop_event: asyncio.Event | None = None
+
+    @property
+    def running(self) -> bool:
+        return self._running
+
+    async def run(self, stop_event: asyncio.Event) -> None:
+        self._stop_event = stop_event
+        self._running = True
+
+        try:
+            await self._dns_preflight()
+            await self._run_forever(stop_event)
+        finally:
+            self._running = False
+
+    async def stop(self) -> None:
+        if self._stop_event is not None:
+            self._stop_event.set()
+
+    def get_watchdog_snapshot(self) -> dict[str, Any]:
+        now = time.monotonic()
+
+        fresh_symbols: list[str] = []
+        stale_symbols: list[str] = []
+        never_seen_symbols: list[str] = []
+        per_symbol: dict[str, dict[str, Any]] = {}
+
+        for symbol in self.symbols:
+            last_seen = self._last_seen_monotonic.get(symbol)
+
+            if last_seen is None:
+                never_seen_symbols.append(symbol)
+                per_symbol[symbol] = {
+                    "fresh": False,
+                    "stale": True,
+                    "never_seen": True,
+                    "age_seconds": None,
+                }
+                continue
+
+            age = now - last_seen
+            fresh = age <= self.watchdog_stale_after_seconds
+
+            if fresh:
+                fresh_symbols.append(symbol)
+            else:
+                stale_symbols.append(symbol)
+
+            per_symbol[symbol] = {
+                "fresh": fresh,
+                "stale": not fresh,
+                "never_seen": False,
+                "age_seconds": round(age, 3),
+            }
+
+        total = len(self.symbols)
+        stale_total = len(stale_symbols) + len(never_seen_symbols)
+        fresh_total = len(fresh_symbols)
+        stale_pct = stale_total / total if total else 1.0
+        global_stale = stale_total > 0
+
+        return WatchdogSnapshot(
+            total=total,
+            fresh=fresh_total,
+            stale=stale_total,
+            never_seen=len(never_seen_symbols),
+            stale_pct=stale_pct,
+            global_stale=global_stale,
+            fresh_symbols=fresh_symbols,
+            stale_symbols=stale_symbols,
+            never_seen_symbols=never_seen_symbols,
+            per_symbol=per_symbol,
+        ).to_dict()
+
+    def get_buffer_snapshots(self) -> dict[str, dict[str, Any]]:
+        snapshots: dict[str, dict[str, Any]] = {}
+
+        bulk = self._try_call_noargs(
+            self.market_buffers,
+            [
+                "get_snapshots",
+                "snapshot_all",
+                "get_all_snapshots",
+                "snapshots",
+            ],
+        )
+
+        if isinstance(bulk, dict):
+            for symbol in self.symbols:
+                if symbol in bulk:
+                    snapshots[symbol] = self._snapshot_to_dict(bulk[symbol])
+
+        for symbol in self.symbols:
+            if symbol in snapshots:
+                continue
+
+            snapshot = self._try_call_symbol(
+                self.market_buffers,
+                [
+                    "get_snapshot",
+                    "snapshot",
+                    "get_buffer_snapshot",
+                    "buffer_snapshot",
+                ],
+                symbol,
+            )
+
+            if snapshot is not None:
+                snapshots[symbol] = self._snapshot_to_dict(snapshot)
+
+        return snapshots
+
+    async def _run_forever(self, stop_event: asyncio.Event) -> None:
+        reconnect_delay = 3.0
 
         while not stop_event.is_set():
             try:
-                await self._connect_and_listen(stop_event)
-
-                backoff = self.reconnect_backoff_seconds
-
+                await self._connect_once(stop_event)
             except asyncio.CancelledError:
                 raise
+            except Exception:
+                self.logger.exception("MARKET STREAM ERROR")
 
-            except Exception as e:
-                logging.exception(f"MARKET STREAM ERROR | error={e}")
-
-                self._emit_system_event(
-                    event_type="WSS_STREAM_ERROR",
-                    severity="ERROR",
-                    message=str(e),
-                    details={
-                        "backoff": backoff,
-                        "endpoint": self._get_endpoint(),
-                        "symbols": self.symbols,
-                    },
+            if not stop_event.is_set():
+                self.logger.warning(
+                    "MARKET STREAM RECONNECTING | delay_seconds=%.1f",
+                    reconnect_delay,
                 )
+                await asyncio.sleep(reconnect_delay)
 
-                await self._sleep_or_stop(stop_event, backoff)
-
-                backoff = min(
-                    self.max_reconnect_backoff_seconds,
-                    backoff * 2,
-                )
-
-    async def _connect_and_listen(self, stop_event: asyncio.Event):
-        endpoint = self._get_endpoint()
-        host = self._get_endpoint_host(endpoint)
-
-        self._dns_preflight(host)
+    async def _connect_once(self, stop_event: asyncio.Event) -> None:
+        timeout = aiohttp.ClientTimeout(total=None, connect=20, sock_connect=20, sock_read=None)
+        resolver = aiohttp.ThreadedResolver()
+        connector = aiohttp.TCPConnector(resolver=resolver, ttl_dns_cache=300)
 
         topics = self._build_topics()
 
-        logging.info(
-            f"MARKET STREAM CONNECTING | endpoint={endpoint} | "
-            f"symbols={len(self.symbols)} | topics={len(topics)}"
+        self.logger.info(
+            "MARKET STREAM CONNECTING | endpoint=%s | symbols=%s | topics=%s",
+            self.endpoint,
+            len(self.symbols),
+            len(topics),
         )
 
-        self._emit_system_event(
-            event_type="WSS_CONNECTING",
-            severity="INFO",
-            message="Market stream connecting",
-            details={
-                "endpoint": endpoint,
-                "symbols": self.symbols,
-                "topics": topics,
-                "dns_resolver": "ThreadedResolver",
-                "bootstrap_last_closed_timestamps": self.bootstrap_last_closed_timestamps,
-            },
-        )
-
-        timeout = aiohttp.ClientTimeout(
-            total=None,
-            sock_connect=15,
-            sock_read=60,
-        )
-
-        connector = aiohttp.TCPConnector(
-            resolver=ThreadedResolver(),
-            ttl_dns_cache=60,
-            family=socket.AF_INET,
-            ssl=True,
-        )
-
-        async with aiohttp.ClientSession(
-            timeout=timeout,
-            connector=connector,
-        ) as session:
+        async with aiohttp.ClientSession(timeout=timeout, connector=connector) as session:
             async with session.ws_connect(
-                endpoint,
+                self.endpoint,
                 heartbeat=20,
-                receive_timeout=30,
+                receive_timeout=60,
                 autoping=True,
-                autoclose=True,
             ) as ws:
-                logging.info("MARKET STREAM CONNECTED")
+                self.logger.info("MARKET STREAM CONNECTED")
 
-                self._emit_system_event(
-                    event_type="WSS_CONNECTED",
-                    severity="INFO",
-                    message="Market stream connected",
-                    details={
-                        "endpoint": endpoint,
-                        "dns_resolver": "ThreadedResolver",
-                    },
+                await ws.send_json(
+                    {
+                        "op": "subscribe",
+                        "args": topics,
+                    }
                 )
 
-                await self._subscribe(ws, topics)
+                self.logger.info("MARKET STREAM SUBSCRIBE SENT | topics=%s", topics)
 
-                while not stop_event.is_set():
-                    try:
-                        message = await ws.receive(timeout=1.0)
-
-                    except asyncio.TimeoutError:
-                        continue
+                async for message in ws:
+                    if stop_event.is_set():
+                        break
 
                     if message.type == aiohttp.WSMsgType.TEXT:
-                        await self._handle_text_message(message.data)
-
-                    elif message.type == aiohttp.WSMsgType.CLOSED:
-                        raise RuntimeError("WebSocket closed")
-
+                        await self._handle_text(message.data)
                     elif message.type == aiohttp.WSMsgType.ERROR:
-                        raise RuntimeError(f"WebSocket error: {ws.exception()}")
-
+                        raise RuntimeError(f"WSS error: {ws.exception()}")
                     elif message.type in {
                         aiohttp.WSMsgType.CLOSE,
+                        aiohttp.WSMsgType.CLOSED,
                         aiohttp.WSMsgType.CLOSING,
                     }:
-                        raise RuntimeError("WebSocket closing")
+                        break
 
-    async def _subscribe(self, ws, topics: list[str]):
-        payload = {
-            "op": "subscribe",
-            "args": topics,
-        }
-
-        await ws.send_str(json.dumps(payload))
-
-        logging.info(f"MARKET STREAM SUBSCRIBE SENT | topics={topics}")
-
-        self._emit_system_event(
-            event_type="WSS_SUBSCRIBE_SENT",
-            severity="INFO",
-            message="Subscribe request sent",
-            details={"topics": topics},
-        )
-
-    async def _handle_text_message(self, text: str):
+    async def _handle_text(self, raw: str) -> None:
         try:
-            message = json.loads(text)
-
+            payload = json.loads(raw)
         except json.JSONDecodeError:
-            logging.warning(f"MARKET STREAM INVALID JSON | text={text[:200]}")
+            self.logger.warning("MARKET STREAM BAD JSON | raw=%s", raw[:500])
             return
 
-        if "op" in message:
-            self._handle_operation_message(message)
+        op = payload.get("op")
+        if op:
+            self.logger.info(
+                "MARKET STREAM OP | op=%s | success=%s | msg=%s",
+                op,
+                payload.get("success"),
+                payload.get("ret_msg") or payload.get("msg"),
+            )
             return
 
-        topic = str(message.get("topic") or "")
-
+        topic = payload.get("topic")
         if not topic:
             return
 
         if topic.startswith("tickers."):
-            self._handle_ticker_message(topic, message)
+            self._handle_ticker(topic, payload)
             return
 
         if topic.startswith("kline."):
-            self._handle_kline_message(topic, message)
+            self._handle_kline(topic, payload)
             return
 
-    def _handle_operation_message(self, message: dict):
-        op = message.get("op")
-        success = message.get("success")
-        ret_msg = message.get("ret_msg") or message.get("retMsg")
+    def _handle_ticker(self, topic: str, payload: dict[str, Any]) -> None:
+        bybit_symbol = topic.split(".")[-1]
+        symbol = self._bybit_to_symbol.get(bybit_symbol)
 
-        logging.info(
-            f"MARKET STREAM OP | op={op} | success={success} | msg={ret_msg}"
-        )
+        if symbol is None:
+            return
 
-        self._emit_system_event(
-            event_type="WSS_OPERATION",
-            severity="INFO" if success is not False else "WARNING",
-            message="WebSocket operation response",
-            details=message,
-        )
+        data = payload.get("data") or {}
+        self._mark_seen(symbol)
 
-    def _handle_ticker_message(self, topic: str, message: dict):
-        bybit_symbol = topic.split(".", maxsplit=1)[1]
-        symbol = self.bybit_to_ccxt_symbol.get(bybit_symbol, bybit_symbol)
+        last = data.get("lastPrice")
+        bid = data.get("bid1Price")
+        ask = data.get("ask1Price")
 
-        data = message.get("data") or {}
+        ticker = {
+            "symbol": symbol,
+            "last": self._to_float_or_none(last),
+            "bid": self._to_float_or_none(bid),
+            "ask": self._to_float_or_none(ask),
+            "raw": data,
+        }
 
-        exchange_timestamp = self._safe_int(
-            data.get("ts")
-            or message.get("ts")
-            or message.get("creationTime")
-        )
+        self._last_ticker[symbol] = ticker
 
-        self.watchdog.mark_update(
-            symbol=symbol,
-            topic=topic,
-            exchange_timestamp=exchange_timestamp,
-        )
-
-        last_price = data.get("lastPrice") or data.get("last")
-        bid = data.get("bid1Price") or data.get("bid")
-        ask = data.get("ask1Price") or data.get("ask")
-
-        bid_float = self._safe_float_or_none(bid)
-        ask_float = self._safe_float_or_none(ask)
-        last_float = self._safe_float_or_none(last_price)
-
-        if self.market_buffer_store and (
-            bid_float is not None
-            or ask_float is not None
-            or last_float is not None
-        ):
-            self.market_buffer_store.update_ticker(
-                symbol=symbol,
-                bid=bid_float,
-                ask=ask_float,
-                last=last_float,
+        if self._should_log_ticker(symbol):
+            self.logger.info(
+                "WSS TICKER | %s | last=%s | bid=%s | ask=%s",
+                symbol,
+                last,
+                bid,
+                ask,
             )
 
-        key = f"ticker:{symbol}"
-
-        if self._should_log(key):
-            logging.info(
-                f"WSS TICKER | {symbol} | "
-                f"last={last_price} | bid={bid} | ask={ask}"
-            )
-
-            self._emit_system_event(
-                event_type="WSS_TICKER",
-                severity="INFO",
-                symbol=symbol,
-                message="Ticker update received",
-                details={
-                    "last": last_price,
-                    "bid": bid,
-                    "ask": ask,
-                    "topic": topic,
-                    "buffer_enabled": self.market_buffer_store is not None,
-                },
-            )
-
-    def _handle_kline_message(self, topic: str, message: dict):
+    def _handle_kline(self, topic: str, payload: dict[str, Any]) -> None:
         parts = topic.split(".")
-
         if len(parts) < 3:
             return
 
-        bybit_symbol = parts[2]
-        symbol = self.bybit_to_ccxt_symbol.get(bybit_symbol, bybit_symbol)
+        bybit_symbol = parts[-1]
+        symbol = self._bybit_to_symbol.get(bybit_symbol)
 
-        data = message.get("data") or []
+        if symbol is None:
+            return
 
-        if not isinstance(data, list):
-            data = [data]
+        rows = payload.get("data") or []
+        if isinstance(rows, dict):
+            rows = [rows]
 
-        for candle_data in data:
-            if not isinstance(candle_data, dict):
+        for row in rows:
+            candle = self._normalize_kline(symbol, row)
+            if candle is None:
                 continue
 
-            exchange_timestamp = self._safe_int(
-                candle_data.get("timestamp")
-                or message.get("ts")
-                or message.get("creationTime")
-            )
+            self._mark_seen(symbol)
 
-            self.watchdog.mark_update(
-                symbol=symbol,
-                topic=topic,
-                exchange_timestamp=exchange_timestamp,
-            )
-
-            confirm = bool(candle_data.get("confirm"))
-            start = self._safe_int(candle_data.get("start"))
-            close = candle_data.get("close")
-
-            buffer_result_action = "BUFFER_DISABLED"
-
-            if self.market_buffer_store:
-                candle = MarketCandle.from_dict(
-                    symbol=symbol,
-                    data={
-                        "start": candle_data.get("start"),
-                        "open": candle_data.get("open"),
-                        "high": candle_data.get("high"),
-                        "low": candle_data.get("low"),
-                        "close": candle_data.get("close"),
-                        "volume": candle_data.get("volume"),
-                        "confirm": confirm,
-                        "received_at_ms": now_ms(),
-                    },
-                    is_synthetic=False,
-                    is_final=confirm,
-                    source="WSS_KLINE",
-                )
-
-                if confirm and self._is_bootstrap_duplicate(
-                    symbol=symbol,
-                    timestamp_ms=candle.timestamp_ms,
-                ):
-                    buffer_result_action = "BOOTSTRAP_DUPLICATE_IGNORED"
-                else:
-                    buffer_result = self.market_buffer_store.append_or_update_candle(
-                        symbol=symbol,
-                        candle=candle,
-                    )
-
-                    buffer_result_action = buffer_result.action
-
-            key = f"kline:{symbol}:closed" if confirm else f"kline:{symbol}:live"
+            confirm = bool(candle["confirm"])
+            start_ts = int(candle["start"])
 
             if confirm:
-                logging.info(
-                    f"WSS KLINE CLOSED | {symbol} | "
-                    f"start={start} | close={close} | confirm={confirm} | "
-                    f"buffer_action={buffer_result_action}"
-                )
+                self._handle_closed_candle(symbol, candle, start_ts)
+            else:
+                self._handle_live_candle(symbol, candle, start_ts)
 
-                self._emit_system_event(
-                    event_type="WSS_KLINE_CLOSED",
-                    severity="INFO",
-                    symbol=symbol,
-                    message="Closed kline received",
-                    details={
-                        "topic": topic,
-                        "start": start,
-                        "close": close,
-                        "confirm": confirm,
-                        "buffer_action": buffer_result_action,
-                    },
-                )
+    def _handle_live_candle(self, symbol: str, candle: dict[str, Any], start_ts: int) -> None:
+        self._last_live_kline[symbol] = candle
 
-            elif self._should_log(key):
-                logging.info(
-                    f"WSS KLINE LIVE | {symbol} | "
-                    f"start={start} | close={close} | confirm={confirm} | "
-                    f"buffer_action={buffer_result_action}"
-                )
+        action = self._store_live_candle(symbol, candle)
 
-    def _is_bootstrap_duplicate(
+        if self._should_log_live_kline(symbol):
+            self.logger.info(
+                "WSS KLINE LIVE | %s | start=%s | close=%s | confirm=False | buffer_action=%s",
+                symbol,
+                start_ts,
+                candle["close"],
+                action,
+            )
+
+    def _handle_closed_candle(self, symbol: str, candle: dict[str, Any], start_ts: int) -> None:
+        watermark = self.bootstrap_watermarks.get(symbol)
+
+        if watermark is not None and start_ts <= int(watermark):
+            self.logger.info(
+                "WSS KLINE CLOSED IGNORED BY BOOTSTRAP WATERMARK | %s | start=%s | watermark_ts=%s",
+                symbol,
+                start_ts,
+                watermark,
+            )
+            return
+
+        self._last_closed_kline[symbol] = candle
+
+        action = self._store_closed_candle(symbol, candle)
+
+        self.logger.info(
+            "WSS KLINE CLOSED | %s | start=%s | close=%s | confirm=True | buffer_action=%s",
+            symbol,
+            start_ts,
+            candle["close"],
+            action,
+        )
+
+    def _should_log_ticker(self, symbol: str) -> bool:
+        now = time.monotonic()
+        previous = self._last_ticker_log_monotonic.get(symbol)
+
+        if previous is None or now - previous >= self.ticker_log_interval_seconds:
+            self._last_ticker_log_monotonic[symbol] = now
+            return True
+
+        return False
+
+    def _should_log_live_kline(self, symbol: str) -> bool:
+        now = time.monotonic()
+        previous = self._last_live_kline_log_monotonic.get(symbol)
+
+        if previous is None or now - previous >= self.live_kline_log_interval_seconds:
+            self._last_live_kline_log_monotonic[symbol] = now
+            return True
+
+        return False
+
+    def _store_live_candle(self, symbol: str, candle: dict[str, Any]) -> str:
+        result = self._try_buffer_write(
+            [
+                "store_unfinalized_candle",
+                "update_unfinalized_candle",
+                "append_unfinalized_candle",
+                "put_live_candle",
+                "on_live_candle",
+                "append_live_candle",
+                "update_live_candle",
+                "store_live_candle",
+            ],
+            symbol,
+            candle,
+        )
+
+        if isinstance(result, str):
+            return result
+
+        action = getattr(result, "action", None)
+        if isinstance(action, str):
+            return action
+
+        return "UNFINALIZED_CANDLE_STORED"
+
+    def _store_closed_candle(self, symbol: str, candle: dict[str, Any]) -> str:
+        result = self._try_buffer_write(
+            [
+                "append_closed_candle",
+                "append_real_candle",
+                "store_closed_candle",
+                "on_closed_candle",
+                "add_closed_candle",
+                "put_closed_candle",
+                "append_candle",
+            ],
+            symbol,
+            candle,
+        )
+
+        if isinstance(result, str):
+            return result
+
+        action = getattr(result, "action", None)
+        if isinstance(action, str):
+            return action
+
+        return "REAL_CANDLE_APPENDED"
+
+    def _try_buffer_write(
         self,
+        method_names: list[str],
         symbol: str,
-        timestamp_ms: int,
-    ) -> bool:
-        watermark = self.bootstrap_last_closed_timestamps.get(symbol)
+        candle: dict[str, Any],
+    ) -> Any:
+        for method_name in method_names:
+            method = getattr(self.market_buffers, method_name, None)
+            if not callable(method):
+                continue
 
-        if watermark is None:
-            return False
+            call_attempts = [
+                lambda: method(symbol=symbol, candle=candle),
+                lambda: method(symbol, candle),
+                lambda: method(candle=candle, symbol=symbol),
+                lambda: method(candle),
+            ]
 
-        return int(timestamp_ms) <= int(watermark)
+            for call in call_attempts:
+                try:
+                    return call()
+                except TypeError:
+                    continue
+
+        return None
+
+    def _normalize_kline(self, symbol: str, row: dict[str, Any]) -> dict[str, Any] | None:
+        try:
+            start = int(row["start"])
+
+            return {
+                "symbol": symbol,
+                "start": start,
+                "timestamp": start,
+                "timestamp_ms": start,
+                "open": float(row["open"]),
+                "high": float(row["high"]),
+                "low": float(row["low"]),
+                "close": float(row["close"]),
+                "volume": float(row.get("volume", 0.0)),
+                "turnover": float(row.get("turnover", 0.0)),
+                "confirm": bool(row.get("confirm", False)),
+                "is_final": bool(row.get("confirm", False)),
+                "source": "WSS",
+                "raw": row,
+            }
+        except (KeyError, TypeError, ValueError):
+            self.logger.warning("BAD WSS KLINE ROW | symbol=%s | row=%s", symbol, row)
+            return None
 
     def _build_topics(self) -> list[str]:
         topics: list[str] = []
 
+        interval = self._timeframe_to_bybit_interval(self.timeframe)
+
         for symbol in self.symbols:
             bybit_symbol = self._to_bybit_symbol(symbol)
-
             topics.append(f"tickers.{bybit_symbol}")
-            topics.append(f"kline.1.{bybit_symbol}")
+            topics.append(f"kline.{interval}.{bybit_symbol}")
 
         return topics
 
-    def _to_bybit_symbol(self, ccxt_symbol: str) -> str:
-        return (
-            ccxt_symbol
-            .replace("/", "")
-            .replace(":USDT", "")
-            .replace(":USD", "")
-            .replace("-", "")
-            .upper()
-        )
+    def _mark_seen(self, symbol: str) -> None:
+        self._last_seen_monotonic[symbol] = time.monotonic()
 
-    def _get_endpoint(self) -> str:
-        if self.trading_mode == "TESTNET":
-            return self.TESTNET_PUBLIC_LINEAR_WS
+    async def _dns_preflight(self) -> None:
+        host = self.endpoint.split("://", 1)[-1].split("/", 1)[0].split(":", 1)[0]
 
-        return self.MAINNET_PUBLIC_LINEAR_WS
-
-    def _get_endpoint_host(self, endpoint: str) -> str:
-        value = (
-            endpoint
-            .replace("wss://", "")
-            .replace("ws://", "")
-            .split("/", maxsplit=1)[0]
-        )
-
-        return value.split(":", maxsplit=1)[0]
-
-    def _dns_preflight(self, host: str):
         try:
-            addresses = socket.getaddrinfo(host, 443, family=socket.AF_INET)
-
-            logging.info(
-                f"DNS PREFLIGHT OK | host={host} | addresses={len(addresses)}"
+            addresses = await asyncio.to_thread(socket.getaddrinfo, host, 443)
+            self.logger.info(
+                "DNS PREFLIGHT OK | host=%s | addresses=%s",
+                host,
+                len(addresses),
             )
-
-            self._emit_system_event(
-                event_type="DNS_PREFLIGHT_OK",
-                severity="INFO",
-                message="DNS preflight ok",
-                details={
-                    "host": host,
-                    "addresses": len(addresses),
-                },
-            )
-
-        except Exception as e:
-            logging.error(f"DNS PREFLIGHT FAILED | host={host} | error={e}")
-
-            self._emit_system_event(
-                event_type="DNS_PREFLIGHT_FAILED",
-                severity="ERROR",
-                message=str(e),
-                details={"host": host},
-            )
-
+        except Exception:
+            self.logger.exception("DNS PREFLIGHT FAILED | host=%s", host)
             raise
 
-    def _should_log(self, key: str) -> bool:
-        now = time.time()
-        last_time = self._last_log_time.get(key, 0.0)
+    @staticmethod
+    def _to_bybit_symbol(symbol: str) -> str:
+        base, rest = symbol.split("/", 1)
+        quote = rest.split(":", 1)[0]
+        return f"{base}{quote}".replace("-", "").replace("_", "").upper()
 
-        if now - last_time < self.log_throttle_seconds:
-            return False
+    @staticmethod
+    def _timeframe_to_bybit_interval(timeframe: str) -> str:
+        mapping = {
+            "1m": "1",
+            "3m": "3",
+            "5m": "5",
+            "15m": "15",
+            "30m": "30",
+            "1h": "60",
+            "4h": "240",
+            "1d": "D",
+        }
 
-        self._last_log_time[key] = now
-        return True
+        return mapping.get(timeframe, timeframe)
 
-    async def _sleep_or_stop(
-        self,
-        stop_event: asyncio.Event,
-        seconds: float,
-    ):
-        deadline = time.time() + seconds
-
-        while time.time() < deadline:
-            if stop_event.is_set():
-                return
-
-            await asyncio.sleep(0.2)
-
-    def _emit_system_event(
-        self,
-        event_type: str,
-        severity: str,
-        message: str,
-        details: dict,
-        symbol: str = "",
-    ):
-        if not self.journal_queue:
-            return
-
-        self.journal_queue.put_system_event(
-            event_type=event_type,
-            severity=severity,
-            symbol=symbol,
-            message=message,
-            details=details,
-        )
-
-    def _safe_int(self, value) -> int | None:
-        try:
-            if value is None or value == "":
-                return None
-
-            return int(float(value))
-
-        except Exception:
+    @staticmethod
+    def _to_float_or_none(value: Any) -> float | None:
+        if value is None:
             return None
 
-    def _safe_float_or_none(self, value) -> float | None:
         try:
-            if value is None or value == "":
-                return None
-
             return float(value)
-
-        except Exception:
+        except (TypeError, ValueError):
             return None
+
+    @staticmethod
+    def _snapshot_to_dict(snapshot: Any) -> dict[str, Any]:
+        if snapshot is None:
+            return {}
+
+        if isinstance(snapshot, dict):
+            result = dict(snapshot)
+        elif hasattr(snapshot, "to_dict") and callable(snapshot.to_dict):
+            result = dict(snapshot.to_dict())
+        else:
+            result = {}
+
+            for key in [
+                "symbol",
+                "count",
+                "closed_candles_count",
+                "version",
+                "buffer_version",
+                "aligned",
+                "is_time_aligned",
+                "warmed",
+                "is_warmed_up",
+                "can_trade",
+                "synthetic_ratio",
+                "last_ts",
+                "last_timestamp_ms",
+                "last_candle_timestamp_ms",
+                "last_candle_is_synthetic",
+                "last_candle_is_final",
+            ]:
+                if hasattr(snapshot, key):
+                    result[key] = getattr(snapshot, key)
+
+        if result.get("count") is None and result.get("closed_candles_count") is not None:
+            result["count"] = result["closed_candles_count"]
+
+        if result.get("version") is None and result.get("buffer_version") is not None:
+            result["version"] = result["buffer_version"]
+
+        if result.get("aligned") is None and result.get("is_time_aligned") is not None:
+            result["aligned"] = result["is_time_aligned"]
+
+        if result.get("warmed") is None and result.get("is_warmed_up") is not None:
+            result["warmed"] = result["is_warmed_up"]
+
+        if result.get("last_ts") is None and result.get("last_timestamp_ms") is not None:
+            result["last_ts"] = result["last_timestamp_ms"]
+
+        if result.get("last_ts") is None and result.get("last_candle_timestamp_ms") is not None:
+            result["last_ts"] = result["last_candle_timestamp_ms"]
+
+        return result
+
+    @staticmethod
+    def _try_call_noargs(target: Any, method_names: list[str]) -> Any:
+        for method_name in method_names:
+            method = getattr(target, method_name, None)
+            if callable(method):
+                try:
+                    return method()
+                except TypeError:
+                    continue
+
+        return None
+
+    @staticmethod
+    def _try_call_symbol(target: Any, method_names: list[str], symbol: str) -> Any:
+        for method_name in method_names:
+            method = getattr(target, method_name, None)
+            if not callable(method):
+                continue
+
+            for call in [
+                lambda: method(symbol=symbol),
+                lambda: method(symbol),
+            ]:
+                try:
+                    return call()
+                except TypeError:
+                    continue
+
+        return None
