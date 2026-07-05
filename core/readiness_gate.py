@@ -61,6 +61,7 @@ class SymbolReadiness:
     buffer_can_trade: bool
     buffer_aligned: bool
     position_supervisor_ok: bool
+    read_only: bool
     watermark_ts: int | None
     buffer_last_ts: int | None
     reasons: list[str] = field(default_factory=list)
@@ -77,6 +78,7 @@ class SymbolReadiness:
             "buffer_can_trade": self.buffer_can_trade,
             "buffer_aligned": self.buffer_aligned,
             "position_supervisor_ok": self.position_supervisor_ok,
+            "read_only": self.read_only,
             "watermark_ts": self.watermark_ts,
             "buffer_last_ts": self.buffer_last_ts,
             "reasons": list(self.reasons),
@@ -112,11 +114,18 @@ class ReadinessSnapshot:
 
 class SignalReadinessGate:
     """
-    Read-only readiness gate.
+    Readiness gate for V6.
+
+    In READ-ONLY mode this gate allows downstream diagnostic signal code
+    to read market buffers when data is bootstrapped, WSS is fresh,
+    buffers are warmed/aligned, and supervisor is OK.
+
+    Important distinction:
+    - buffer_can_trade=False blocks execution/trading mode.
+    - buffer_can_trade=False does NOT block read-only signal observation.
 
     This component NEVER sends orders, NEVER closes positions,
-    and NEVER changes TP/SL. It only evaluates whether downstream
-    strategy code is allowed to read market buffers.
+    and NEVER changes TP/SL.
     """
 
     def __init__(
@@ -187,6 +196,7 @@ class SignalReadinessGate:
                 watchdog_snapshot=watchdog_snapshot,
                 buffer_snapshot=buffer_snapshots.get(symbol),
                 position_supervisor_ok=supervisor_ok,
+                read_only=read_only,
             )
 
             symbol_results[symbol] = readiness
@@ -231,6 +241,7 @@ class SignalReadinessGate:
         watchdog_snapshot: Any,
         buffer_snapshot: Any,
         position_supervisor_ok: bool,
+        read_only: bool,
     ) -> SymbolReadiness:
         reasons: list[str] = []
 
@@ -267,7 +278,8 @@ class SignalReadinessGate:
                 False,
             )
         )
-        if not buffer_can_trade:
+
+        if not read_only and not buffer_can_trade:
             reasons.append("BUFFER_CANNOT_TRADE")
 
         buffer_aligned = _as_bool(
@@ -285,7 +297,12 @@ class SignalReadinessGate:
         buffer_last_ts = _as_int_or_none(
             _get_first_value(
                 buffer_snapshot,
-                ["last_ts", "last_timestamp_ms", "last_candle_timestamp_ms", "timestamp_ms"],
+                [
+                    "last_ts",
+                    "last_timestamp_ms",
+                    "last_candle_timestamp_ms",
+                    "timestamp_ms",
+                ],
                 None,
             )
         )
@@ -303,7 +320,6 @@ class SignalReadinessGate:
             and wss_fresh
             and buffer_present
             and buffer_warmed
-            and buffer_can_trade
             and buffer_aligned
             and position_supervisor_ok
             and len(reasons) == 0
@@ -320,6 +336,7 @@ class SignalReadinessGate:
             buffer_can_trade=buffer_can_trade,
             buffer_aligned=buffer_aligned,
             position_supervisor_ok=position_supervisor_ok,
+            read_only=read_only,
             watermark_ts=watermark_ts,
             buffer_last_ts=buffer_last_ts,
             reasons=reasons,
@@ -389,29 +406,40 @@ class SignalReadinessGate:
             if previous is None or previous != current:
                 if current:
                     self.logger.warning(
-                        "READINESS GATE SYMBOL READY | %s | watermark_ts=%s | buffer_last_ts=%s",
+                        "READINESS GATE SYMBOL READY | %s | watermark_ts=%s | buffer_last_ts=%s | buffer_can_trade=%s | read_only=%s",
                         symbol,
                         readiness.watermark_ts,
                         readiness.buffer_last_ts,
+                        readiness.buffer_can_trade,
+                        readiness.read_only,
                     )
                 else:
                     self.logger.warning(
-                        "READINESS GATE SYMBOL BLOCKED | %s | reasons=%s | watermark_ts=%s | buffer_last_ts=%s",
+                        "READINESS GATE SYMBOL BLOCKED | %s | reasons=%s | watermark_ts=%s | buffer_last_ts=%s | buffer_can_trade=%s | read_only=%s",
                         symbol,
                         readiness.reasons,
                         readiness.watermark_ts,
                         readiness.buffer_last_ts,
+                        readiness.buffer_can_trade,
+                        readiness.read_only,
                     )
 
             self._last_symbol_states[symbol] = current
 
         if self.log_every_evaluation:
+            reasons_by_symbol = {
+                symbol: readiness.reasons
+                for symbol, readiness in snapshot.symbols.items()
+                if readiness.reasons
+            }
+
             self.logger.warning(
-                "READINESS GATE SNAPSHOT | global_ready=%s | ready=%s | blocked=%s | ready_symbols=%s | blocked_symbols=%s | reasons=%s",
+                "READINESS GATE SNAPSHOT | global_ready=%s | ready=%s | blocked=%s | ready_symbols=%s | blocked_symbols=%s | reasons=%s | symbol_reasons=%s",
                 snapshot.global_ready,
                 len(snapshot.ready_symbols),
                 len(snapshot.blocked_symbols),
                 snapshot.ready_symbols,
                 snapshot.blocked_symbols,
                 snapshot.global_reasons,
+                reasons_by_symbol,
             )

@@ -13,6 +13,7 @@ from typing import Any
 from core.bootstrap_scheduler import BootstrapScheduler
 from core.market_stream_skeleton import MarketStreamSkeleton
 from core.readiness_gate import SignalReadinessGate
+from core.signal_engine_skeleton import ReadOnlySignalEngineSkeleton
 
 
 TRADING_MODE = "DEMO"
@@ -81,6 +82,7 @@ def print_banner() -> None:
     print("MARKET BUFFERS: ENABLED")
     print("REST BOOTSTRAP: ENABLED")
     print("SIGNAL READINESS GATE: ENABLED")
+    print("READ-ONLY SIGNAL ENGINE: ENABLED")
     print("SYMBOLS:")
     for symbol in SYMBOLS:
         print(f" - {symbol}")
@@ -719,10 +721,11 @@ async def periodic_snapshots(
         await asyncio.sleep(interval_seconds)
 
 
-async def readiness_loop(
+async def readiness_and_signal_loop(
     *,
     stop_event: asyncio.Event,
     readiness_gate: SignalReadinessGate,
+    signal_engine: ReadOnlySignalEngineSkeleton,
     market_stream: MarketStreamSkeleton,
     position_supervisor: Any,
     bootstrap_done: bool,
@@ -733,17 +736,26 @@ async def readiness_loop(
 ) -> None:
     while not stop_event.is_set():
         supervisor_snapshot = get_position_supervisor_snapshot(position_supervisor)
+        watchdog_snapshot = market_stream.get_watchdog_snapshot()
+        buffer_snapshots = market_stream.get_buffer_snapshots()
 
-        readiness_gate.evaluate(
+        readiness_snapshot = readiness_gate.evaluate(
             bootstrap_done=bootstrap_done,
             bootstrap_successful_symbols=bootstrap_successful_symbols,
             bootstrap_failed_symbols=bootstrap_failed_symbols,
             bootstrap_watermarks=bootstrap_watermarks,
-            watchdog_snapshot=market_stream.get_watchdog_snapshot(),
-            buffer_snapshots=market_stream.get_buffer_snapshots(),
+            watchdog_snapshot=watchdog_snapshot,
+            buffer_snapshots=buffer_snapshots,
             position_supervisor_snapshot=supervisor_snapshot,
             position_supervisor_ok=bool(supervisor_snapshot.get("ok", True)),
             read_only=READ_ONLY,
+        )
+
+        signal_engine.evaluate(
+            readiness_snapshot=readiness_snapshot,
+            buffer_snapshots=buffer_snapshots,
+            watchdog_snapshot=watchdog_snapshot,
+            position_supervisor_snapshot=supervisor_snapshot,
         )
 
         await asyncio.sleep(interval_seconds)
@@ -762,6 +774,7 @@ async def main() -> None:
     logger.warning("MARKET BUFFERS ENABLED")
     logger.warning("REST BOOTSTRAP ENABLED")
     logger.warning("SIGNAL READINESS GATE ENABLED")
+    logger.warning("READ-ONLY SIGNAL ENGINE ENABLED")
     logger.warning("=" * 50)
 
     stop_event = asyncio.Event()
@@ -821,6 +834,16 @@ async def main() -> None:
             log_every_evaluation=True,
         )
 
+        signal_engine = ReadOnlySignalEngineSkeleton(
+            symbols=SYMBOLS,
+            market_buffers=market_buffer_store,
+            logger=logger,
+            min_candles=20,
+            fast_window=5,
+            slow_window=20,
+            log_interval_seconds=30.0,
+        )
+
         market_stream = MarketStreamSkeleton(
             symbols=SYMBOLS,
             market_buffers=market_buffer_store,
@@ -844,10 +867,11 @@ async def main() -> None:
             name="periodic_snapshots",
         )
 
-        readiness_task = asyncio.create_task(
-            readiness_loop(
+        readiness_signal_task = asyncio.create_task(
+            readiness_and_signal_loop(
                 stop_event=stop_event,
                 readiness_gate=readiness_gate,
+                signal_engine=signal_engine,
                 market_stream=market_stream,
                 position_supervisor=position_supervisor,
                 bootstrap_done=bootstrap_done,
@@ -856,18 +880,18 @@ async def main() -> None:
                 bootstrap_watermarks=bootstrap_watermarks,
                 interval_seconds=10.0,
             ),
-            name="readiness_loop",
+            name="readiness_and_signal_loop",
         )
 
         await stop_event.wait()
 
-        for task in [stream_task, snapshots_task, readiness_task]:
+        for task in [stream_task, snapshots_task, readiness_signal_task]:
             task.cancel()
 
         await asyncio.gather(
             stream_task,
             snapshots_task,
-            readiness_task,
+            readiness_signal_task,
             return_exceptions=True,
         )
 
